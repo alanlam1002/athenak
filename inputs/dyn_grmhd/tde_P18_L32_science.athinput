@@ -1,3 +1,5 @@
+# STAGE ACTION C1 (user 2026-11-29, R-291 addendum): at C1 apply tde_P18_L32_science.C1.stage with scripts/apply_stage_keys.py
+#   (the remnant-only fine cut: amr_density_frac_fine 0.1, amr_deref_frac_fine 0.03, amr_buffer_fine 0.5); chain stage label "keys:<file>".
 # R-289 addendum (user 2026-11-27): (a) star_vel_mode = coordinate with star_vel = V = alpha0 v - beta0 (tde_parabolic_orbit_ic.py
 #   --x0 82 --periapsis 18); (b) legacy shock sensor + flag exchange off (C-229, bitwise); (c) the relative tracker + automatic exit
 #   (L32T's c252 keys, R-252 calibration); (d) solve_interval 8 extrapolated (C-286/C-288/C-289). Binary: proj/tde >= 0c28ba54,

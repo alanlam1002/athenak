@@ -30,6 +30,8 @@ l = 2, m = 0 wave through Z4cWeyl (FD order 2(ng-1) against the closed form).
 M2e B4 (chat/0023): trackers on the axis: velocity -beta^x2 at the interpolation order
 2 ng; transverse components and the position update exact; off-axis positions, walk
 mode, drift control and horizon dumps stop the run.
+M2e B5a (chat/0023): H of two Brill-Lindquist punctures converges at the FD order
+2(ng-1); a product of the two conformal factors (not a solution) does not converge.
 Measured orders (N = 32 -> 64; CPU and PVC agree to round-off) are in the 1C report;
 the thresholds below sit 0.3-0.6 under them.
 """
@@ -235,3 +237,19 @@ def check_m2e_track_fatals():
         proc = subprocess.run(["./athena", "-i", name], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
         assert proc.returncode != 0 and msg in proc.stdout, (line, proc.stdout[-2000:])
+
+
+def check_m2e_bl(ng):
+    """Constraints of two-puncture data: FD order, M_i = 0, and a control (not a solution)
+    whose H stays at O(1e-3). Measured orders (CPU): 1.97, 3.97, 5.75 for ng = 2, 3, 4."""
+    npt = 2 * ng + 1
+    rs = []
+    for n in NS:
+        rc, out, res = run(ng, npt, n)
+        assert rc == 0 and "CARTOON_TEST PASS" in out, out[-3000:]
+        rs.append(res)
+    o = {k: math.log2(rs[1][k] / rs[2][k]) for k in ("err_H_bl2", "err_H_blx")}
+    assert o["err_H_bl2"] >= 2 * (ng - 1) - 0.3, (o, rs)
+    assert all(r["err_M_bl2"] <= 1.0e-12 for r in rs), rs
+    assert o["err_H_blx"] < 0.5, (o, rs)
+    assert rs[2]["err_H_blx"] > 10.0 * rs[2]["err_H_bl2"], rs[2]

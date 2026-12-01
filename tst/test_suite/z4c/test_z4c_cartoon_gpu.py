@@ -85,3 +85,11 @@ def test_cartoon_m2e_track_fatals_gpu():
         cc.check_m2e_track_fatals()
     finally:
         testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2e_bl_gpu(ng):
+    try:
+        cc.check_m2e_bl(ng)
+    finally:
+        testutils.cleanup()

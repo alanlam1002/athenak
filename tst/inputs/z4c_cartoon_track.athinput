@@ -1,0 +1,83 @@
+<comment>
+problem   = M2e B5a: trackers and a static puncture under 2D Cartoon
+# z4c_cartoon_punc (chi = 0, moving-puncture gauge) with the puncture at mesh x2 = 1/3,
+# i.e. 1/6 of a cell from the nearest cell centre at dx = M/8, M/16 and M/32. Tracker 0
+# starts on the puncture; trackers 1 and 2 start 0.5M above and below it and must move.
+# L = 8M: the outer boundary cannot influence the puncture before t ~ 5M.
+
+<job>
+basename  = ctrack
+
+<mesh>
+nghost    = 2
+coord     = cylindrical_axisym   # 2D Cartoon (D-014); physical (x, y, z) = mesh (x1, -x3, x2)
+nx1       = 64        # R in [0, 8]: dx = M/8
+x1min     = 0.0
+x1max     = 8.0
+ix1_bc    = reflect    # the axis
+ox1_bc    = outflow    # Sommerfeld
+nx2       = 128        # z in [-8, 8]
+x2min     = -8.0
+x2max     = 8.0
+ix2_bc    = outflow
+ox2_bc    = outflow
+nx3       = 1
+x3min     = -0.5
+x3max     = 0.5
+ix3_bc    = periodic
+ox3_bc    = periodic
+
+<meshblock>
+nx1       = 32
+nx2       = 32
+nx3       = 1
+
+<mesh_refinement>
+refinement = none
+
+<time>
+evolution  = dynamic
+integrator = rk4
+cfl_number = 0.25
+nlim       = -1
+tlim       = 2.0
+
+<z4c>
+lapse_oplog     = 2.0      # 1+log
+lapse_harmonicf = 1.0
+lapse_harmonic  = 0.0
+lapse_advect    = 1.0
+shift_Gamma     = 1.0      # d_t beta = Gamma - eta beta (+ advection)
+shift_advect    = 1.0
+shift_eta       = 1.0      # eta = 1/M (D-026)
+diss            = 0.02
+chi_div_floor   = 1e-05
+damp_kappa1     = 0.02
+damp_kappa2     = 0.0
+cartoon_ydiss   = false
+co_0_type = BH
+co_0_y    = 0.333333333333333333    # mesh x2 = physical z
+co_1_type = BH
+co_1_y    = 0.833333333333333333
+co_2_type = BH
+co_2_y    = -0.166666666666666667
+constraints_on_output_only = true   # D-025
+
+<fastflow>
+num_horizons = 0
+
+<problem>
+pgen_name = z4c_spinning_puncture
+punc_ADM_mass = 1.0
+punc_chi = 0.0
+spin_coord = les        # chi = 0: isotropic Schwarzschild, psi = 1 + M/(2r)
+spin_lapse = w          # alpha = W = psi^-2 (pre-collapsed)
+spin_shift = zero
+punc_center_x1 = 0.0
+punc_center_x2 = 0.333333333333333333
+punc_center_x3 = 0.0
+
+<output1>
+file_type  = hst
+dt         = 0.25
+data_format = %.17e

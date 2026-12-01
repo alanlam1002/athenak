@@ -19,7 +19,11 @@ these checks are their cheap counterparts. Analysis: vis/python/cartoon_m2d.py.
     and 2M): on y = 0, in both domains of dependence, the 2D Cartoon and 3D Cartesian
     states agree to truncation level, and every odd-y component (g_xy, g_yz, A_xy, A_yz,
     beta^y, Gamma^y) has the same sign in both wherever it is above 1e-3 of its maximum.
-Thresholds sit beyond the values measured in aurora/0018 (results/N_m2d_probe).
+  * M2e B5a, static puncture (z4c_cartoon_track, puncture at z = 1/3 so that no grid
+    symmetry holds it, dx = M/8 and M/16, t = 3M): the tracker on the puncture stays
+    there; trackers 0.5M above and below it move towards it by the same distance.
+Thresholds sit beyond the values measured in aurora/0018 (results/N_m2d_probe); for the
+static puncture, beyond results/AF_m2e_b5a.
 """
 
 import glob
@@ -172,3 +176,36 @@ def check_t3_find_dt():
     for r in rows:
         assert abs(r[2] - 1.0) <= T3_MASS_TOL, (r[1], r[2])
         assert max(abs(r[3]), abs(r[4]), abs(r[5])) <= 1e-12, r[3:6]
+
+
+# --- M2e B5a: static puncture ---------------------------------------------------------
+# max |z - z0| of the tracker on the puncture, dx = M/16, t <= 3M (measured 1.4e-4,
+# 1.0e-5, 7.8e-6 for ng = 2, 3, 4); the limit is about 3 times that. The error falls by
+# 151, 86 and 23 from M/8 to M/16, with no clean order (the data are not smooth at the
+# puncture), so only a factor of 8 is required.
+TRACK_MAX = {2: 4.2e-4, 3: 3.1e-5, 4: 2.4e-5}
+TRACK_GAIN = 8.0
+
+
+def check_track(ng):
+    z0 = (1.0 / 3.0, 5.0 / 6.0, -1.0 / 6.0)
+    err = []
+    for n in (8, 16):
+        d, _ = run("z4c_cartoon_track.athinput",
+                   [f"mesh/nghost={ng}", f"mesh/nx1={8 * n}", f"mesh/nx2={16 * n}",
+                    "time/tlim=3.0"])
+        z = []
+        for q in range(3):
+            with open(os.path.join(d, f"ctrack.co_{q}.txt")) as fh:
+                rows = [[float(v) for v in ln.split()] for ln in fh
+                        if ln.strip() and not ln.startswith("#")]
+            assert len(rows) == 12 * n, (n, q, len(rows))   # dt = dx/4, one row per step
+            assert all(r[2] == r[3] == 0.0 and math.isfinite(r[4]) for r in rows), (n, q)
+            z.append([r[4] - z0[q] for r in rows])
+        err.append(max(abs(v) for v in z[0]))
+        up, low = z[1][-1], z[2][-1]          # measured -0.091 ... -0.097 and +0.096 ...
+        assert -0.15 < up < -0.05 and 0.05 < low < 0.15, (n, up, low)
+        if n == 16:
+            assert abs(up + low) < 1.0e-3, (up, low)   # measured 2e-5 or less
+    assert err[1] <= TRACK_MAX[ng], err
+    assert err[0] >= TRACK_GAIN * err[1], err

@@ -78,6 +78,11 @@
 //!        err_wx_teuk    error over all (l, m) / the exact (2, 0) mode    (FD order)
 //!        max_wx_teuk    the exact (2, 0) mode / a (must not be 0)
 //!
+//! M2e B5a (chat/0023): H of two Brill-Lindquist punctures (masses 1 and 0.6 on the axis
+//! at mesh x2 = bh_zc and -bh_zc, outside the domain), as B (K = 0):
+//!        err_H_bl2    psi = 1 + sum m/(2 r)                         (FD order)
+//!        err_H_blx    control: psi = product of the (1 + m/(2 r)), not a solution
+//!
 //! M2e B4 (chat/0023) adds the trackers (trackers of the deck, on the axis): beta^x2 of
 //! the rotating field, axis ghosts from CartoonAxisBC, then one position update:
 //!        err_trk_vel  max |v + beta(0, x2)|          (interpolation order 2 ng)
@@ -405,7 +410,8 @@ void AnalyticConfInv(const T &x, const T &y, const T &z, T gm[3][3]) {
 }
 
 // Exact vacuum ADM data at mesh (x1, x2, x3) in mesh components (D-017): which = 0
-// Schwarzschild isotropic, 1 Kerr-Schild (M = 1, spin a along physical +z = mesh +x2).
+// Schwarzschild isotropic, 1 Kerr-Schild (M = 1, spin a along physical +z = mesh +x2),
+// 2 / 3 two punctures at mesh x2 = zc and -zc (M2e B5a).
 // Black hole on the axis at mesh x2 = zc. Out: g[6], K[6] (mesh order 00 01 02 11 12 22),
 // psi4. flip_k (negative control): K's odd-y components keep the physical sign, an
 // inconsistent D-017 mapping that is no longer a solution.
@@ -414,6 +420,16 @@ void ExactVacuum(const int which, const Real a, const Real zc, const Real x1,
                  const Real x2, const Real x3, const bool flip_k, Real *g, Real *K,
                  Real &psi4) {
   const Real x = x1, y = -x3, z = x2 - zc;   // physical, centred
+  if (which >= 2) {   // two punctures: 2 Brill-Lindquist, 3 control (not a solution)
+    const Real ra = Kokkos::sqrt(x*x + y*y + z*z);
+    const Real rb = Kokkos::sqrt(x*x + y*y + (x2 + zc)*(x2 + zc));
+    const Real fa = 0.5/ra, fb = 0.3/rb;
+    const Real psi = (which == 2) ? 1.0 + fa + fb : (1.0 + fa)*(1.0 + fb);
+    psi4 = psi*psi*psi*psi;
+    for (int n = 0; n < 6; ++n) { g[n] = 0.0; K[n] = 0.0; }
+    g[0] = psi4; g[3] = psi4; g[5] = psi4;
+    return;
+  }
   if (which == 0) {
     const Real r = Kokkos::sqrt(x*x + y*y + z*z);
     const Real psi = 1.0 + 0.5/r;
@@ -1359,6 +1375,8 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
     eadm = TestADMToZ4c(pmbp, pin);
     TestConstraints(pmbp, pin, 0, "schw");
     TestConstraints(pmbp, pin, 1, "kerr");
+    TestConstraints(pmbp, pin, 2, "bl2");
+    TestConstraints(pmbp, pin, 3, "blx");
   }
 
   // 7. M2f: FastFlow Cartoon point evaluation (near-axis included)

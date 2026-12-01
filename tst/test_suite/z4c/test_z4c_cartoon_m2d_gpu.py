@@ -39,3 +39,12 @@ def test_cartoon_m2d_t3_find_dt_gpu():
     finally:
         c.cleanup()
         testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2e_track_static_gpu(ng):
+    try:
+        c.check_track(ng)
+    finally:
+        c.cleanup()
+        testutils.cleanup()

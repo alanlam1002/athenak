@@ -433,6 +433,19 @@ are unaffected), or run the CPU part directly in the PBS script on the head node
 Relative A/B timings taken under the binding are still comparable; absolute ones are
 not. Refs: notes repo aurora/0016, chat/0019.
 
+### Multi-rank MPI runs on Aurora need NUM_BITS_LID = 12 (2026-11-28)
+
+Aurora's MPICH has `MPI_TAG_UB = 2^18 - 1 = 262143` and rejects larger tags with
+`Invalid tag`. AthenaK builds a boundary tag as `(bufid << NUM_BITS_LID) | lid`
+(`src/bvals/bvals.hpp`). With the default `NUM_BITS_LID 14` (`src/athena.hpp`), any
+buffer ID of 16 or more gives a tag above 2^18. 2D meshes use 24 buffer IDs and 3D
+meshes use 56, so in practice every multi-rank run fails.
+
+For Aurora MPI builds, edit the define to 12 before building. That leaves 6 + 12 = 18
+bits, and caps each rank at 2^12 = 4096 MeshBlocks. This is a build-only edit and is
+not committed. The cartoon M2d confirmation runs used it (`builds_m2d/gpu_mpi`, notes
+repo aurora/0020). Non-MPI builds are unaffected.
+
 ## Incidents
 
 **2026-08-04, manual-verification `rm -rf` near-miss.** While manually inspecting

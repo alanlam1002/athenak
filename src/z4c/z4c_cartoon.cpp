@@ -266,11 +266,25 @@ void Z4c::CartoonSetup(ParameterInput *pin) {
   if (pm->mb_indcs.nx1 < pm->mb_indcs.ng) {
     fatal("2D Cartoon: <meshblock> nx1 must be >= nghost");
   }
+  // Wave extraction (M2e B3): u_weyl has no physical-boundary ghosts except at the axis,
+  // so the spheres must stay ng cells inside the outer boundaries.
+  const int nrad_ext = pin->GetOrAddReal("z4c", "nrad_wave_extraction", 0);
+  for (int n = 0; n < nrad_ext; ++n) {
+    const Real rad = pin->GetOrAddReal("z4c", "extraction_radius_" + std::to_string(n),
+                                       10);
+    const RegionSize &ms = pm->mesh_size;
+    const int ng = pm->mb_indcs.ng;
+    if (!(rad > 0.0) || rad > ms.x1max - ng*ms.dx1 || rad > ms.x2max - ng*ms.dx2 ||
+        -rad < ms.x2min + ng*ms.dx2) {
+      fatal("2D Cartoon: extraction_radius_" + std::to_string(n) + " must be > 0 and "
+            "its sphere (centre = mesh origin) at least nghost cells inside the mesh");
+    }
+  }
+  if (nrad_ext > 0 && pin->GetOrAddInteger("z4c", "extraction_ntheta", 32) < 9) {
+    fatal("2D Cartoon: extraction_ntheta must be >= 9 (exact quadrature for lmax = 8)");
+  }
   // Consumers that would read y-derivatives or Cartesian positions they cannot map yet
   // (Cartoon-aware versions come in M2).
-  if (pin->GetOrAddReal("z4c", "nrad_wave_extraction", 0) > 0) {
-    fatal("2D Cartoon: wave extraction (Weyl scalars) is not supported yet (M2)");
-  }
   if (pin->DoesParameterExist("z4c", "co_0_type")) {
     fatal("2D Cartoon: compact-object trackers are not supported yet (M2)");
   }
@@ -337,16 +351,16 @@ void Z4c::CartoonAlloc() {
 //! \brief D-002 axis boundary on a fine array: i < is from i >= is with parity signs, on
 //! MeshBlocks whose inner x1 face is the (reflecting) mesh boundary. The production path
 //! is the same rule inside MeshBoundaryValues::Z4cBCs; this entry point lets the unit
-//! test apply it alone, with a deliberately altered table.
+//! test apply it alone, with a deliberately altered table, and fills u_weyl (WaveExtr).
 
 void Z4c::CartoonAxisBC(MeshBlockPack *pmbp, DvceArray5D<Real> u,
                         const CartoonParity &par) {
   auto &indcs = pmbp->pmesh->mb_indcs;
   const int ng = indcs.ng, is = indcs.is;
-  const int n2 = u.extent_int(3), n3 = u.extent_int(2);
+  const int n2 = u.extent_int(3), n3 = u.extent_int(2), nvar = u.extent_int(1);
   const int nmb = pmbp->nmb_thispack;
   auto &mb_bcs = pmbp->pmb->mb_bcs;
-  par_for("cartoon_axis_bc", DevExeSpace(), 0, nmb-1, 0, nz4c-1, 0, n3-1, 0, n2-1,
+  par_for("cartoon_axis_bc", DevExeSpace(), 0, nmb-1, 0, nvar-1, 0, n3-1, 0, n2-1,
   KOKKOS_LAMBDA(const int m, const int n, const int k, const int j) {
     if (mb_bcs.d_view(m, BoundaryFace::inner_x1) != BoundaryFlag::reflect) return;
     for (int g = 0; g < ng; ++g) {

@@ -23,6 +23,7 @@
 #include "athena_tensor.hpp"
 #include "geodesic-grid/geodesic_grid.hpp"
 #include "geodesic-grid/spherical_grid.hpp"
+#include "geodesic-grid/gauss_legendre.hpp"
 
 // forward declarations
 class Coordinates;
@@ -255,6 +256,11 @@ class Z4c {
 
   // geodesic grid for wave extr
   std::vector<std::unique_ptr<SphericalGrid>> spherical_grids;
+  // 2D Cartoon (M2e B3): Gauss-Legendre x uniform-phi spheres in the physical frame
+  // instead (spherical_grids stays empty), and conj(-2Y_lm) times the quadrature weight
+  // at their angles (the same for every radius; filled on first use)
+  std::vector<std::unique_ptr<GaussLegendreGrid>> cartoon_spheres;
+  std::vector<Real> cartoon_ylm;
   // array storing waveform at each radii
   Real * psi_out;
   Real waveform_dt;
@@ -314,6 +320,11 @@ class Z4c {
   template <int NGHOST>
   void Z4cWeyl(MeshBlockPack *pmbp);
   void WaveExtr(MeshBlockPack *pmbp);
+  // r psi4 modes l = 2..lmax on Cartoon sphere g (this rank's part): re, im per (l, m)
+  void CartoonWaveModes(MeshBlockPack *pmbp, int g, int lmax, Real *modes);
+  template <int NGHOST>
+  void CartoonWeylToSphere(MeshBlockPack *pmbp, GaussLegendreGrid *grid,
+                           DvceArray2D<Real> vals);
   void AlgConstr(MeshBlockPack *pmbp);
   // Cartoon fill u0 -> u_cart (K12, K3). The overload with arguments exists for the unit
   // test (npt scan, deliberately wrong parity, direct-interpolation cross-check at x<0).

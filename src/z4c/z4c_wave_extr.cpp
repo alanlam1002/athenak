@@ -29,6 +29,8 @@
 #include "coordinates/cell_locations.hpp"
 #include "geodesic-grid/geodesic_grid.hpp"
 #include "geodesic-grid/spherical_grid.hpp"
+#include "geodesic-grid/gauss_legendre.hpp"
+#include "z4c/fastflow_cartoon.hpp"
 
 namespace z4c {
 
@@ -60,6 +62,78 @@ void swsh(Real * ylmR, Real * ylmI, int l, int m, Real theta, Real phi) {
 int LmIndex(int l,int m) {
     return l*l+m+l-4;
 }
+
+//----------------------------------------------------------------------------------------
+//! \fn void Z4c::CartoonWeylToSphere()
+//! \brief 2D Cartoon (M2e B3): interpolate u_weyl (re, im r psi4) to the physical-frame
+//! sphere. 0 at points on other ranks. u_weyl's axis ghosts must be filled.
+
+template <int NGHOST>
+void Z4c::CartoonWeylToSphere(MeshBlockPack *pmbp, GaussLegendreGrid *grid,
+                              DvceArray2D<Real> vals) {
+  const RegionIndcs indcs = pmbp->pmesh->mb_indcs;
+  auto size = pmbp->pmb->mb_size;
+  const int nmb = pmbp->nmb_thispack;
+  const Real x3plane = 0.5*(pmbp->pmesh->mesh_size.x3min + pmbp->pmesh->mesh_size.x3max);
+  auto u = u_weyl;
+  auto pos = grid->cart_pos;
+  par_for("cartoon_weyl2sph", DevExeSpace(), 0, grid->nangles-1,
+  KOKKOS_LAMBDA(const int p) {
+    Real v[2] = {0.0, 0.0};
+    CartoonScalarPoint<NGHOST>(u, 2, indcs, size, nmb, x3plane, pos.d_view(p,0),
+                               pos.d_view(p,1), pos.d_view(p,2), v);
+    vals(p,0) = v[0];
+    vals(p,1) = v[1];
+  });
+}
+
+//----------------------------------------------------------------------------------------
+//! \fn void Z4c::CartoonWaveModes()
+//! \brief 2D Cartoon (M2e B3): r psi4 modes on sphere g. Z4cWeyl's tetrad and the
+//! harmonics share the polar axis physical z = mesh x2, so psi4 is an axisymmetric
+//! scalar. ntheta Gauss-Legendre x 2 ntheta uniform phi points integrate products of
+//! l <= 8 harmonics exactly, so the m != 0 modes vanish to round-off.
+
+void Z4c::CartoonWaveModes(MeshBlockPack *pmbp, int g, int lmax, Real *modes) {
+  GaussLegendreGrid *grid = cartoon_spheres[g].get();
+  const int nang = grid->nangles;
+  const int nmodes = LmIndex(lmax, lmax) + 1;
+  if (cartoon_ylm.empty()) {
+    cartoon_ylm.resize(2*static_cast<size_t>(nmodes)*nang);
+    size_t c = 0;
+    for (int l = 2; l <= lmax; ++l) {
+      for (int m = -l; m <= l; ++m) {
+        for (int p = 0; p < nang; ++p) {
+          Real yr, yi;
+          swsh(&yr, &yi, l, m, grid->polar_pos.h_view(p,0), grid->polar_pos.h_view(p,1));
+          cartoon_ylm[c++] = grid->int_weights.h_view(p)*yr;
+          cartoon_ylm[c++] = -grid->int_weights.h_view(p)*yi;
+        }
+      }
+    }
+  }
+
+  DvceArray2D<Real> vals("cartoon_weyl_sphere", nang, 2);
+  switch (pmbp->pmesh->mb_indcs.ng) {
+    case 2: CartoonWeylToSphere<2>(pmbp, grid, vals); break;
+    case 3: CartoonWeylToSphere<3>(pmbp, grid, vals); break;
+    case 4: CartoonWeylToSphere<4>(pmbp, grid, vals); break;
+  }
+  auto hv = Kokkos::create_mirror_view_and_copy(HostMemSpace(), vals);
+
+  size_t c = 0;
+  for (int n = 0; n < nmodes; ++n) {
+    Real re = 0.0, im = 0.0;
+    for (int p = 0; p < nang; ++p) {
+      const Real yr = cartoon_ylm[c++], yi = cartoon_ylm[c++];
+      re += hv(p,0)*yr - hv(p,1)*yi;
+      im += hv(p,0)*yi + hv(p,1)*yr;
+    }
+    modes[2*n] = re;
+    modes[2*n+1] = im;
+  }
+}
+
 //----------------------------------------------------------------------------------------
 // \!fn void Z4c::Z4cWeyl(MeshBlockPack *pmbp)
 // \brief compute the weyl scalars given the adm variables and matter state
@@ -71,8 +145,11 @@ void Z4c::WaveExtr(MeshBlockPack *pmbp) {
   auto &u_weyl = pmbp->pz4c->u_weyl;
   auto &psi_out = pmbp->pz4c->psi_out;
 
+  // 2D Cartoon (M2e B3): Gauss-Legendre spheres
+  const bool cartoon = IsCartoon();
+
   // number of radii
-  int nradii = grids.size();
+  int nradii = cartoon ? cartoon_spheres.size() : grids.size();
 
   // maximum l; TODO(@hzhu): read in from input file
   int lmax = 8;
@@ -80,7 +157,19 @@ void Z4c::WaveExtr(MeshBlockPack *pmbp) {
 
   Real ylmR,ylmI;
   int count = 0;
+  if (cartoon) {
+    // m = 0, spin weight -2: psi4 = rho^2 F(rho^2, z) is even across the axis (both
+    // parts). The other ghosts come from the u_weyl exchange.
+    CartoonParity even;
+    for (int n = 0; n < kCartoonMaxVar; ++n) even.p[n] = 1;
+    CartoonAxisBC(pmbp, u_weyl, even);
+  }
   for (int g=0; g<nradii; ++g) {
+    if (cartoon) {
+      CartoonWaveModes(pmbp, g, lmax, &psi_out[count]);
+      count += 2*(LmIndex(lmax, lmax) + 1);
+      continue;
+    }
     // Interpolate Weyl scalars to the surface
     grids[g]->InterpolateToSphere(2, u_weyl);
     for (int l = 2; l < lmax+1; ++l) {
@@ -127,7 +216,8 @@ void Z4c::WaveExtr(MeshBlockPack *pmbp) {
       std::string filename = "waveforms/rpsi4_real_";
       std::string filename2 = "waveforms/rpsi4_imag_";
       std::stringstream strObj;
-      strObj << std::setfill('0') << std::setw(4) << grids[g]->radius;
+      strObj << std::setfill('0') << std::setw(4)
+             << (cartoon ? cartoon_spheres[g]->radius : grids[g]->radius);
       filename += strObj.str();
       filename += ".txt";
       filename2 += strObj.str();

@@ -221,7 +221,12 @@ Z4c::Z4c(MeshBlockPack *ppack, ParameterInput *pin) :
   int nlev = pin->GetOrAddReal("z4c", "extraction_nlev", 10);
   for (int i=0; i<nrad; i++) {
     Real rad = pin->GetOrAddReal("z4c", "extraction_radius_"+std::to_string(i), 10);
-    grids.push_back(std::make_unique<SphericalGrid>(ppack, nlev, rad));
+    if (IsCartoon()) {
+      int nth = pin->GetOrAddInteger("z4c", "extraction_ntheta", 32);
+      cartoon_spheres.push_back(std::make_unique<GaussLegendreGrid>(ppack, nth, rad));
+    } else {
+      grids.push_back(std::make_unique<SphericalGrid>(ppack, nlev, rad));
+    }
   }
   // TODO(@dur566): Why is the size of psi_out hardcoded?
   psi_out = new Real[nrad*77*2];

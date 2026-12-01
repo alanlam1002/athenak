@@ -48,6 +48,25 @@ Real CartoonInterp2D(const DvceArray5D<Real> &val, int var, const RegionIndcs &i
   return ival;
 }
 
+//----------------------------------------------------------------------------------------
+//! \fn bool CartoonScalarPoint
+//! \brief Axisymmetric scalars val(m, 0..nvar-1, ks, j, i) at physical (x, y, z) by the
+//! same mapping and interpolant as below, with no rotation (M2e B3: psi4 in the
+//! axis-adapted tetrad). Returns false if the mapped point is not on this rank. Near the
+//! axis the stencil reads the x1 < 0 ghosts, which the caller must have filled.
+template <int NGHOST>
+KOKKOS_INLINE_FUNCTION
+bool CartoonScalarPoint(const DvceArray5D<Real> &val, const int nvar,
+                        const RegionIndcs &indcs, const DualArray1D<RegionSize> &size,
+                        const int nmb, const Real x3plane, const Real x, const Real y,
+                        const Real z, Real *out) {
+  Real pos[3] = {Kokkos::sqrt(x*x + y*y), z, x3plane};
+  auto iw = IndicesAndWeights<NGHOST>(indcs, size, pos, nmb);
+  if (!iw.point_exist) return false;
+  for (int n = 0; n < nvar; ++n) out[n] = CartoonInterp2D<NGHOST>(val, n, indcs, iw, -1);
+  return true;
+}
+
 KOKKOS_INLINE_FUNCTION
 void CartoonAxisymBracket(const Real T[3][3], Real B[3][3]) {
   for (int i = 0; i < 3; ++i) {

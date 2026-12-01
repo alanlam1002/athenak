@@ -62,3 +62,11 @@ def test_cartoon_m2e_weyl_cpu(ng):
         cc.check_m2e_weyl(ng)
     finally:
         testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2e_wave_cpu(ng):
+    try:
+        cc.check_m2e_wave(ng)
+    finally:
+        testutils.cleanup()

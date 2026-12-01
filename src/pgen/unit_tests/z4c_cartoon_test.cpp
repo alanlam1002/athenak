@@ -60,7 +60,24 @@
 //! D_k K_ij, evaluated in the physical frame (polar axis z) with 8th-order differences of
 //! the physical Cartesian data: no Cartoon code, no D-017 mapping.
 //!        err_psi4re_*, err_psi4im_*  r psi4 in the interior            (FD order)
-//!        max_psi4re_*, max_psi4im_*  size of the reference (must not be 0) <array>
+//!        max_psi4re_*, max_psi4im_*  size of the reference (must not be 0)
+//!
+//! M2e B3 (chat/0023) adds the psi4 extraction: WaveExtr on sphere 0, modes from psi_out.
+//!   A. u_weyl = sum_l (c_l + i d_l) (r/R)^l exp(R^2 - r^2) -2Y_l0, l = 2 ... 8, on the
+//!      active cells only (ghosts = 1e30: MeshBlock ghosts come from the u_weyl exchange,
+//!      the axis ghosts from WaveExtr). Exact modes c_l + i d_l:
+//!        err_wx_l0    max over l of the m = 0 error     (interpolation order 2 ng)
+//!        max_wx_m     largest |m != 0| mode             (round-off, gate)
+//!        err_wx_ghost axis ghosts WaveExtr filled, r < 1 (round-off, gate)
+//!        err_wx_axis  CartoonScalarPoint at rho = 0.03 ... 1.6 dx1     (order 2 ng);
+//!      the last two see a wrong axis parity, which the modes hardly do (psi4 ~ rho^2)
+//!   B. the regular l = 2, m = 0 even-parity TT wave (Teukolsky 1982 angular functions,
+//!      A = 15 j_2(wr)/(wr)^2 cos p; trace, divergence and wave equation checked
+//!      symbolically) with amplitude +-a, Z4cWeyl, exchange, WaveExtr; half the
+//!      difference of the two removes the O(a^2) terms. Exact r psi4 in closed form:
+//!        err_wx_teuk    error over all (l, m) / the exact (2, 0) mode    (FD order)
+//!        max_wx_teuk    the exact (2, 0) mode / a (must not be 0)
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -797,6 +814,227 @@ void TestWeyl(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
   }
 }
 
+// -2Y_l0(theta) = sqrt((2l+1)/(4 pi) (l-2)!/(l+2)!) sin^2(theta) P_l''(cos theta), with
+// P_l'' = 3 C^(5/2)_{l-2} (independent of swsh in z4c_wave_extr.cpp)
+KOKKOS_INLINE_FUNCTION
+Real SwY20(const int l, const Real ct, const Real st) {
+  Real cm = 0.0, c = 1.0;          // Gegenbauer C_{-1}, C_0
+  for (int n = 1; n <= l - 2; ++n) {
+    const Real cn = (2.0*ct*(n + 1.5)*c - (n + 3.0)*cm)/n;
+    cm = c;
+    c = cn;
+  }
+  const Real nrm = (2.0*l + 1.0)/(4.0*M_PI*(l + 2.0)*(l + 1.0)*l*(l - 1.0));
+  return Kokkos::sqrt(nrm)*st*st*3.0*c;
+}
+
+// Regular l = 2, m = 0 TT wave: radial functions A, B, C and
+// beta = r (3 C' - (6 B - 3 C - 3 A)/r), all times cos(phase) = 1, as series in (w r)^2.
+// TT fixes B = (r A' + 3 A)/3, C = (r B' + 3 B + A)/4.
+KOKKOS_INLINE_FUNCTION
+void TeukRadial(const Real q, Real &A, Real &B, Real &C, Real &beta) {
+  A = B = C = beta = 0.0;
+  Real a = 1.0;                    // coefficient of q^k in A, times q^k
+  for (int k = 0; k < 30; ++k) {
+    if (k > 0) a *= -0.5*q/(k*(2.0*k + 5.0));
+    const Real b = (2.0*k + 3.0)/3.0*a;
+    const Real c = ((2.0*k + 3.0)*b + a)/4.0;
+    A += a; B += b; C += c;
+    beta += 6.0*k*c - 6.0*b + 3.0*c + 3.0*a;
+  }
+}
+
+// exchange the MeshBlock ghosts of u_weyl, then WaveExtr; modes (re, im) on every rank
+std::vector<Real> ExtractModes(MeshBlockPack *pmbp) {
+  Z4c *pz4c = pmbp->pz4c;
+  auto *pb = pz4c->pbval_weyl;
+  pb->InitRecv(2);
+  pb->PackAndSendCC(pz4c->u_weyl, pz4c->coarse_u_weyl);
+  while (pb->RecvAndUnpackCC(pz4c->u_weyl, pz4c->coarse_u_weyl) !=
+         TaskStatus::complete) {}
+  while (pb->ClearSend() != TaskStatus::complete) {}
+  while (pb->ClearRecv() != TaskStatus::complete) {}
+  pz4c->WaveExtr(pmbp);
+  std::vector<Real> md(pz4c->psi_out, pz4c->psi_out + 2*77);
+#if MPI_PARALLEL_ENABLED
+  MPI_Bcast(md.data(), 2*77, MPI_ATHENA_REAL, 0, MPI_COMM_WORLD);
+#endif
+  return md;
+}
+
+// Test A field (re, im) at mesh (x1, x2); even in x1
+KOKKOS_INLINE_FUNCTION
+void WaveField(const Real x1, const Real x2, const Real R, Real *v) {
+  const Real r = Kokkos::sqrt(x1*x1 + x2*x2);
+  Real rl = (r/R)*Kokkos::exp(R*R - r*r);
+  v[0] = 0.0;
+  v[1] = 0.0;
+  for (int l = 2; l <= 8; ++l) {
+    rl *= r/R;
+    const Real y = rl*SwY20(l, x2/r, x1/r);
+    v[0] += y/l;
+    v[1] += y*(0.1*l - 0.55);
+  }
+}
+
+// Max error of CartoonScalarPoint(u_weyl) against WaveField near the axis (after
+// WaveExtr has filled the axis ghosts); 1e30 if a point is on no rank or on several
+template <int NG>
+Real NearAxisError(MeshBlockPack *pmbp, const Real R) {
+  const RegionIndcs indcs_ = pmbp->pmesh->mb_indcs;
+  auto size = pmbp->pmb->mb_size;
+  const int nmb = pmbp->nmb_thispack;
+  auto u_weyl = pmbp->pz4c->u_weyl;
+  const auto &ms = pmbp->pmesh->mesh_size;
+  const Real x3plane = 0.5*(ms.x3min + ms.x3max), dx1 = ms.dx1;
+  Real e = 0.0;
+  int nfound = 0;
+  Kokkos::parallel_reduce("cartoon_test_wx_axis",
+    Kokkos::RangePolicy<>(DevExeSpace(), 0, 5*8),
+  KOKKOS_LAMBDA(const int n, Real &mx, int &cnt) {
+    const Real f[5] = {0.03, 0.3, 0.6, 1.1, 1.6};
+    const Real rho = f[n % 5]*dx1, z = -0.46 + 0.13*(n/5), az = 0.4 + 1.3*(n/5);
+    Real v[2], ex[2];
+    if (z4c::CartoonScalarPoint<NG>(u_weyl, 2, indcs_, size, nmb, x3plane,
+                                    rho*Kokkos::cos(az), rho*Kokkos::sin(az), z, v)) {
+      ++cnt;
+      WaveField(rho, z, R, ex);
+      for (int q = 0; q < 2; ++q) {
+        const Real d = v[q] - ex[q];
+        mx = Kokkos::fmax(mx, Kokkos::isfinite(d) ? Kokkos::fabs(d) : 1.0e30);
+      }
+    }
+  }, Kokkos::Max<Real>(e), Kokkos::Sum<int>(nfound));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &e, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &nfound, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  return (nfound == 5*8) ? e : 1.0e30;
+}
+
+// M2e B3: psi4 extraction. Returns the larger of the exact errors of test A: the largest
+// |m != 0| mode and the axis ghost error.
+Real TestWaveExtr(MeshBlockPack *pmbp, ParameterInput *pin) {
+  Z4c *pz4c = pmbp->pz4c;
+  const RegionIndcs indcs_ = pmbp->pmesh->mb_indcs;
+  const int is = indcs_.is, ie = indcs_.ie, js = indcs_.js, je = indcs_.je;
+  const int ks = indcs_.ks, nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  auto u_weyl = pz4c->u_weyl;
+  const Real R = pz4c->cartoon_spheres[0]->radius;
+
+  // A. analytic u_weyl on the active cells; every ghost is a sentinel
+  Kokkos::deep_copy(u_weyl, 1.0e30);
+  par_for("cartoon_test_wx", DevExeSpace(), 0, nmb-1, js, je, is, ie,
+  KOKKOS_LAMBDA(const int m, const int j, const int i) {
+    Real x1, x2, x3;
+    Z4cCartesianPos(kAx, size.d_view(m), indcs_, ks, j, i, x1, x2, x3);
+    Real v[2];
+    WaveField(x1, x2, R, v);
+    u_weyl(m,0,ks,j,i) = v[0];
+    u_weyl(m,1,ks,j,i) = v[1];
+  });
+  std::vector<Real> md = ExtractModes(pmbp);
+  Real el0 = 0.0, em = 0.0;
+  auto upd = [](Real &mx, const Real v) {   // a NaN must not be lost in the max
+    mx = std::fmax(mx, std::isfinite(v) ? std::fabs(v) : 1.0e30);
+  };
+  for (int l = 2; l <= 8; ++l) {
+    for (int mm = -l; mm <= l; ++mm) {
+      const int n = l*l + mm + l - 4;
+      if (mm == 0) {
+        upd(el0, md[2*n] - 1.0/l);
+        upd(el0, md[2*n+1] - (0.1*l - 0.55));
+      } else {
+        upd(em, md[2*n]);
+        upd(em, md[2*n+1]);
+      }
+    }
+  }
+
+  // the axis ghosts WaveExtr filled, and the interpolation next to the axis
+  Real eg = 0.0;
+  Kokkos::parallel_reduce("cartoon_test_wx_ghost",
+    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, 0}, {nmb, je+1, is}),
+  KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+    Real x1, x2, x3;
+    Z4cCartesianPos(kAx, size.d_view(m), indcs_, ks, j, i, x1, x2, x3);
+    if (x1 > 0.0 || x1*x1 + x2*x2 > 1.0) return;
+    Real v[2];
+    WaveField(x1, x2, R, v);
+    for (int q = 0; q < 2; ++q) {
+      const Real d = u_weyl(m,q,ks,j,i) - v[q];
+      mx = Kokkos::fmax(mx, Kokkos::isfinite(d) ? Kokkos::fabs(d) : 1.0e30);
+    }
+  }, Kokkos::Max<Real>(eg));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &eg, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  Real ea = 0.0;
+  switch (indcs_.ng) {
+    case 2: ea = NearAxisError<2>(pmbp, R); break;
+    case 3: ea = NearAxisError<3>(pmbp, R); break;
+    case 4: ea = NearAxisError<4>(pmbp, R); break;
+  }
+
+  // B. linear wave through the whole chain
+  const Real w = pin->GetOrAddReal("problem", "wave_omega", 5.0), ph = 0.7;
+  const Real amp = pin->GetOrAddReal("problem", "wave_amp", 1.0e-4);
+  const Real cp = std::cos(ph), sp = std::sin(ph);
+  auto u_adm = pmbp->padm->u_adm;
+  const int n1 = u_adm.extent_int(4), n2 = u_adm.extent_int(3);
+  using adm::ADM;
+  std::vector<Real> tk(2*77, 0.0);
+  for (int sg = -1; sg <= 1; sg += 2) {
+    const Real a0 = sg*amp;
+    par_for("cartoon_test_teuk", DevExeSpace(), 0, nmb-1, 0, n2-1, 0, n1-1,
+    KOKKOS_LAMBDA(const int m, const int j, const int i) {
+      Real x1, x2, x3;
+      Z4cCartesianPos(kAx, size.d_view(m), indcs_, 0, j, i, x1, x2, x3);
+      const Real r = Kokkos::sqrt(x1*x1 + x2*x2);
+      // physical (x, 0, z) = mesh (x1, x2); for x1 < 0 both e_theta and h_rtheta flip
+      const Real s = x1/r, c = x2/r;
+      Real A, B, C, beta;
+      TeukRadial(w*w*r*r, A, B, C, beta);
+      const Real hrr = A*(2.0 - 3.0*s*s), hrt = -3.0*B*s*c;
+      const Real htt = 3.0*C*s*s - A, hpp = -3.0*C*s*s + A*(3.0*s*s - 1.0);
+      // mesh order 11 12 13 22 23 33 (D-017: x1 = x, x2 = z, x3 = -y)
+      const Real h[6] = {hrr*s*s + 2.0*hrt*s*c + htt*c*c,
+                         hrr*s*c + hrt*(c*c - s*s) - htt*s*c, 0.0,
+                         hrr*c*c - 2.0*hrt*s*c + htt*s*s, 0.0, hpp};
+      const Real del[6] = {1.0, 0.0, 0.0, 1.0, 0.0, 1.0};
+      for (int o = 0; o < 6; ++o) {
+        u_adm(m,ADM::I_ADM_GXX+o,ks,j,i) = del[o] + a0*cp*h[o];
+        u_adm(m,ADM::I_ADM_KXX+o,ks,j,i) = 0.5*a0*w*sp*h[o];   // K = -d_t h/2
+      }
+      u_adm(m,ADM::I_ADM_PSI4,ks,j,i) = 1.0;
+    });
+    switch (indcs_.ng) {
+      case 2: pz4c->Z4cWeyl<2>(pmbp); break;
+      case 3: pz4c->Z4cWeyl<3>(pmbp); break;
+      case 4: pz4c->Z4cWeyl<4>(pmbp); break;
+    }
+    md = ExtractModes(pmbp);
+    for (int n = 0; n < 2*77; ++n) tk[n] += 0.5*sg*md[n]/amp;
+  }
+  // r psi4 = r (-(E_tt - E_pp)/2 + B_phi,theta), E = w^2 h/2, B = curl K; psi4 ~ sin^2
+  Real A, B, C, beta;
+  TeukRadial(w*w*R*R, A, B, C, beta);
+  const Real ex20 = (-0.25*w*w*cp*(6.0*C - 3.0*A)*R + 0.5*w*sp*beta)/
+                    (0.25*std::sqrt(15.0/(2.0*M_PI)));
+  Real et = 0.0;
+  for (int n = 0; n < 2*77; ++n) upd(et, tk[n] - ((n == 2*2) ? ex20 : 0.0));
+  if (global_variable::my_rank == 0) {
+    std::printf("CARTOON_RESULT err_wx_l0 %.17e all\n", el0);
+    std::printf("CARTOON_RESULT max_wx_m %.17e all\n", em);
+    std::printf("CARTOON_RESULT err_wx_ghost %.17e all\n", eg);
+    std::printf("CARTOON_RESULT err_wx_axis %.17e all\n", ea);
+    std::printf("CARTOON_RESULT err_wx_teuk %.17e all\n", et/std::fabs(ex20));
+    std::printf("CARTOON_RESULT max_wx_teuk %.17e all\n", std::fabs(ex20));
+  }
+  return std::fmax(em, eg);
+}
+
 // M2f: FastFlow Cartoon point evaluation against the rotating analytic field
 template <int NG>
 void TestFastFlowPoint(MeshBlockPack *pmbp) {
@@ -1080,15 +1318,21 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
     TestWeyl(pmbp, pin, 1, "kerr");
   }
 
+  // 9. M2e B3: psi4 extraction (needs nrad_wave_extraction > 0)
+  Real ewxm = 0.0;
+  if (pz4c->nrad > 0 && pin->GetOrAddBoolean("problem", "m2e_wave", true)) {
+    ewxm = TestWaveExtr(pmbp, pin);
+  }
+
   // gates: the exact checks
   int nmax;
   const Real ea = MaxOf(eaxis, nmax);
   bool ok = (ea <= tol_exact) && (exc <= tol_exact) && (epos <= tol_exact) &&
-            (eadm <= tol_exact);
+            (eadm <= tol_exact) && (ewxm <= tol_exact);
   if (global_variable::my_rank == 0) {
     std::printf("CARTOON_TEST %s err_axis=%.3e (%s) err_xcheck=%.3e err_pos=%.3e "
-                "err_adm2z4c=%.3e tol=%.1e\n", ok ? "PASS" : "FAIL", ea,
-                Z4c::Z4c_names[nmax], exc, epos, eadm, tol_exact);
+                "err_adm2z4c=%.3e err_wx_exact=%.3e tol=%.1e\n", ok ? "PASS" : "FAIL", ea,
+                Z4c::Z4c_names[nmax], exc, epos, eadm, ewxm, tol_exact);
   }
   if (!ok) std::exit(EXIT_FAILURE);
 }

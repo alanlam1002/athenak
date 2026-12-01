@@ -24,6 +24,9 @@ against the analytic field: g, K at order 2 ng, d_k g at 2 ng - 1, the near-axis
 M2e B2 (chat/0023): r psi4 from Z4cWeyl on Schwarzschild and Kerr-Schild data (hole off
 the tetrad origin) against a physical-frame electric/magnetic-Weyl reference: Re and Im
 at the FD order 2(ng-1); Im psi4 = 0 for Schwarzschild.
+M2e B3 (chat/0023): psi4 extraction (WaveExtr) of an analytic field with l = 2 ... 8
+(m = 0 modes at the interpolation order 2 ng, m != 0 at round-off), and of a linear
+l = 2, m = 0 wave through Z4cWeyl (FD order 2(ng-1) against the closed form).
 Measured orders (N = 32 -> 64; CPU and PVC agree to round-off) are in the 1C report;
 the thresholds below sit 0.3-0.6 under them.
 """
@@ -167,3 +170,28 @@ def check_m2e_weyl(ng):
     assert rs[2]["err_psi4im_schw"] <= 1.0e-10, rs[2]
     if ng == 4:
         assert max(rs[2][k] for k in M2E_WEYL_KEYS) <= 3.0e-11, rs[2]
+
+
+def check_m2e_wave(ng):
+    """psi4 extraction under Cartoon. m != 0 modes and axis ghosts are also exact gates in
+    the pgen. Linear wave, ng = 4 (a = amplitude, w = frequency): the part of the error
+    that does not converge is 0.13 a^2 for a = 1e-2 and 1e-3 at w = 5, i.e. 1.3e-9 at
+    a = 1e-4, where N = 128 gives 1.4e-9. Smaller a is worse at N = 128 (6e-9 at 1e-5,
+    3e-8 at 1e-6). w = 5 keeps the N = 64 error (3.4e-8) above that; at w = 3 it is
+    5e-9 and does not fall at N = 128. w = 6 is avoided: the E and B parts of psi4
+    nearly cancel on the sphere."""
+    npt = 2 * ng + 1
+    rs = []
+    for n in NS:
+        rc, out, res = run(ng, npt, n)
+        assert rc == 0 and "CARTOON_TEST PASS" in out, out[-3000:]
+        rs.append(res)
+    o = {k: math.log2(rs[1][k] / rs[2][k])
+         for k in ("err_wx_l0", "err_wx_axis", "err_wx_teuk")}
+    for k in ("err_wx_l0", "err_wx_axis"):
+        assert o[k] >= 2 * ng - 0.5, (k, o, rs)
+    assert o["err_wx_teuk"] >= 2 * (ng - 1) - 0.3, (o, rs)
+    for r in rs:
+        assert r["max_wx_m"] <= 1.0e-12, r
+        assert r["err_wx_ghost"] <= 1.0e-12, r
+        assert r["max_wx_teuk"] > 0.1, r

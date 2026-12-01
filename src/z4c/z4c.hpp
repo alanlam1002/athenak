@@ -122,7 +122,7 @@ class Z4c {
   // load balanced or prolongated. Only allocated when cartoon != none.
   DvceArray5D<Real> u_cart;
   // The same for the ADM set (g_ij, K_ij, psi4 of u_adm), used by the ADM constraints
-  // (M2a). Allocated on first use.
+  // (M2a) and the Weyl scalars (M2e). Allocated on first use.
   DvceArray5D<Real> u_adm_cart;
 
   struct ADM_vars {

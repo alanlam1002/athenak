@@ -53,8 +53,14 @@
 //! derivatives:
 //!        err_ffg, err_ffK           (interpolation order 2 ng)
 //!        err_ffdg_far  (rho >= dx1), err_ffdg_axis (rho < dx1)   (order 2 ng - 1)
-
-#include <array>
+//!
+//! M2e B2 (chat/0023) adds Z4cWeyl on the exact data B and C (hole off the tetrad origin,
+//! so psi4 != 0; with spin Im psi4 != 0). The reference is the vacuum identity
+//! psi4 = -(E_ab - i B_ab) q^a q^b/2, q = e_theta - i e_phi, E and B from R_ij, K_ij and
+//! D_k K_ij, evaluated in the physical frame (polar axis z) with 8th-order differences of
+//! the physical Cartesian data: no Cartoon code, no D-017 mapping.
+//!        err_psi4re_*, err_psi4im_*  r psi4 in the interior            (FD order)
+//!        max_psi4re_*, max_psi4im_*  size of the reference (must not be 0) <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -519,24 +525,17 @@ Real TestADMToZ4c(MeshBlockPack *pmbp, ParameterInput *pin) {
   return ept;
 }
 
-// B/C: exact vacuum data -> ADMToZ4c -> ADMConstraints; report H, M_i, Z
-void TestConstraints(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
-                     const char *tag) {
-  auto &indcs = pmbp->pmesh->mb_indcs;
-  const int ng = indcs.ng, is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
-  const int ks = indcs.ks;
-  const int nmb = pmbp->nmb_thispack;
+// u_adm = the exact vacuum data on the whole plane (all ghosts)
+void FillExactVacuum(MeshBlockPack *pmbp, const int which, const Real spin,
+                     const Real zc, const bool flip_k) {
   auto &size = pmbp->pmb->mb_size;
-  const RegionIndcs indcs_ = indcs;
+  const RegionIndcs indcs_ = pmbp->pmesh->mb_indcs;
+  const int ks = indcs_.ks;
+  const int nmb = pmbp->nmb_thispack;
   auto u_adm = pmbp->padm->u_adm;
   const int n1 = u_adm.extent_int(4), n2 = u_adm.extent_int(3);
-  const Real spin = pin->GetOrAddReal("problem", "bh_spin", 0.6);
-  const Real zc = pin->GetOrAddReal("problem", "bh_zc", -4.0);
-  const bool flip_k = pin->GetOrAddBoolean("problem", "kerr_flip_k_odd", false);
   using adm::ADM;
-
-  ResetZ4c(pmbp);
-  par_for("cartoon_test_m2a_vac", DevExeSpace(), 0, nmb-1, 0, n2-1, 0, n1-1,
+  par_for("cartoon_test_exact_vac", DevExeSpace(), 0, nmb-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(const int m, const int j, const int i) {
     Real x1, x2, x3;
     Z4cCartesianPos(kAx, size.d_view(m), indcs_, 0, j, i, x1, x2, x3);
@@ -548,6 +547,21 @@ void TestConstraints(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
     }
     u_adm(m,ADM::I_ADM_PSI4,ks,j,i) = psi4;
   });
+}
+
+// B/C: exact vacuum data -> ADMToZ4c -> ADMConstraints; report H, M_i, Z
+void TestConstraints(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
+                     const char *tag) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int ng = indcs.ng, is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks;
+  const int nmb = pmbp->nmb_thispack;
+  const Real spin = pin->GetOrAddReal("problem", "bh_spin", 0.6);
+  const Real zc = pin->GetOrAddReal("problem", "bh_zc", -4.0);
+  const bool flip_k = pin->GetOrAddBoolean("problem", "kerr_flip_k_odd", false);
+
+  ResetZ4c(pmbp);
+  FillExactVacuum(pmbp, which, spin, zc, flip_k);
   CallADMToZ4c(ng, pmbp, pin);
   CallADMConstraints(ng, pmbp);
 
@@ -577,6 +591,209 @@ void TestConstraints(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
     std::printf("CARTOON_RESULT err_H_%s %.17e all\n", tag, eh);
     std::printf("CARTOON_RESULT err_M_%s %.17e all\n", tag, em);
     std::printf("CARTOON_RESULT err_Z_%s %.17e all\n", tag, std::sqrt(ez));
+  }
+}
+
+// Physical-frame exact data at physical (x, y, z), hole at z = zc; u = g, K, each in
+// the order xx xy xz yy yz zz
+KOKKOS_INLINE_FUNCTION
+void PhysVacuum(const int which, const Real a, const Real zc, const Real x, const Real y,
+                const Real z, Real *u) {
+  if (which == 0) {
+    const Real r = Kokkos::sqrt(x*x + y*y + (z - zc)*(z - zc));
+    const Real psi = 1.0 + 0.5/r;
+    for (int n = 0; n < 12; ++n) u[n] = 0.0;
+    u[0] = u[3] = u[5] = psi*psi*psi*psi;
+    return;
+  }
+  Real alp, bx, by, bz, psi4;
+  ComputeADMDecomposition(x, y, z - zc, false, a, &alp, &bx, &by, &bz, &psi4,
+                          &u[0], &u[1], &u[2], &u[3], &u[4], &u[5],
+                          &u[6], &u[7], &u[8], &u[9], &u[10], &u[11]);
+}
+
+// Reference r psi4 at physical (x, 0, z): psi4 = -(E_ab - i B_ab) q^a q^b/2 (vacuum),
+// E_ab = R_ab + K K_ab - K_ac K^c_b, B_ab = eps_a^cd D_c K_db, q = e_theta - i e_phi,
+// triad (e_r, e_theta, e_phi) about the z axis, orthonormalised as in Z4cWeyl (phi
+// first, then r, then theta).
+KOKKOS_INLINE_FUNCTION
+void RefPsi4(const int which, const Real spin, const Real zc, const Real x, const Real z,
+             Real &re, Real &im) {
+  const Real h = 0.05;
+  const Real c1[4] = {4.0/5.0, -1.0/5.0, 4.0/105.0, -1.0/280.0};
+  const Real c2[4] = {8.0/5.0, -1.0/5.0, 8.0/315.0, -1.0/560.0};
+  Real u[12], du[3][12], ddu[3][3][12], v[12];
+  PhysVacuum(which, spin, zc, x, 0.0, z, u);
+  for (int d = 0; d < 3; ++d) {
+    for (int n = 0; n < 12; ++n) {
+      du[d][n] = 0.0;
+      ddu[d][d][n] = -205.0/72.0*u[n]/(h*h);
+    }
+    for (int q = 1; q <= 4; ++q) {
+      for (int sg = -1; sg <= 1; sg += 2) {
+        Real p[3] = {x, 0.0, z};
+        p[d] += sg*q*h;
+        PhysVacuum(which, spin, zc, p[0], p[1], p[2], v);
+        for (int n = 0; n < 12; ++n) {
+          du[d][n] += sg*c1[q-1]*v[n]/h;
+          ddu[d][d][n] += c2[q-1]*v[n]/(h*h);
+        }
+      }
+    }
+  }
+  for (int d = 0; d < 3; ++d)
+  for (int e = d + 1; e < 3; ++e) {
+    for (int n = 0; n < 12; ++n) ddu[d][e][n] = 0.0;
+    for (int q = 1; q <= 4; ++q)
+    for (int t = 1; t <= 4; ++t)
+    for (int sq = -1; sq <= 1; sq += 2)
+    for (int st = -1; st <= 1; st += 2) {
+      Real p[3] = {x, 0.0, z};
+      p[d] += sq*q*h;
+      p[e] += st*t*h;
+      PhysVacuum(which, spin, zc, p[0], p[1], p[2], v);
+      for (int n = 0; n < 12; ++n) {
+        ddu[d][e][n] += sq*st*c1[q-1]*c1[t-1]*v[n]/(h*h);
+      }
+    }
+    for (int n = 0; n < 12; ++n) ddu[e][d][n] = ddu[d][e][n];
+  }
+  Real g[3][3], K[3][3], gi[3][3];
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    g[a][b] = u[SymOff(a, b)];
+    K[a][b] = u[6 + SymOff(a, b)];
+  }
+  const Real det = adm::SpatialDet(u[0], u[1], u[2], u[3], u[4], u[5]);
+  adm::SpatialInv(1.0/det, u[0], u[1], u[2], u[3], u[4], u[5], &gi[0][0], &gi[0][1],
+                  &gi[0][2], &gi[1][1], &gi[1][2], &gi[2][2]);
+  gi[1][0] = gi[0][1]; gi[2][0] = gi[0][2]; gi[2][1] = gi[1][2];
+  // Christoffel symbols Gd[c][a][b] (first kind, c lowered), Gu[c][a][b] (second kind)
+  Real Gd[3][3][3], Gu[3][3][3];
+  for (int c = 0; c < 3; ++c)
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    Gd[c][a][b] = 0.5*(du[a][SymOff(b, c)] + du[b][SymOff(a, c)] - du[c][SymOff(a, b)]);
+  }
+  for (int c = 0; c < 3; ++c)
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    Gu[c][a][b] = 0.0;
+    for (int d = 0; d < 3; ++d) Gu[c][a][b] += gi[c][d]*Gd[d][a][b];
+  }
+  Real trK = 0.0;
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) trK += gi[a][b]*K[a][b];
+  Real E[3][3], DK[3][3][3];
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    E[a][b] = trK*K[a][b];
+    for (int c = 0; c < 3; ++c)
+    for (int d = 0; d < 3; ++d) {
+      E[a][b] -= gi[c][d]*K[a][c]*K[d][b];
+      // Ricci tensor
+      E[a][b] += 0.5*gi[c][d]*(ddu[a][c][SymOff(b, d)] + ddu[b][c][SymOff(a, d)] -
+                               ddu[c][d][SymOff(a, b)] - ddu[a][b][SymOff(c, d)]);
+      for (int e = 0; e < 3; ++e) {
+        E[a][b] += gi[c][d]*(Gu[e][a][c]*Gd[e][b][d] - Gu[e][a][b]*Gd[e][c][d]);
+      }
+    }
+    for (int c = 0; c < 3; ++c) {     // D_c K_ab
+      DK[c][a][b] = du[c][6 + SymOff(a, b)];
+      for (int d = 0; d < 3; ++d) {
+        DK[c][a][b] -= Gu[d][c][a]*K[d][b] + Gu[d][c][b]*K[a][d];
+      }
+    }
+  }
+  // B_ab = eps_a^cd D_c K_db with eps^{ecd} = [ecd]/sqrt(det), index e lowered
+  Real B[3][3];
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    B[a][b] = 0.0;
+    for (int e = 0; e < 3; ++e) {
+      const int c = (e + 1) % 3, d = (e + 2) % 3;
+      B[a][b] += g[a][e]*(DK[c][d][b] - DK[d][c][b])/Kokkos::sqrt(det);
+    }
+  }
+  // triad at (x, 0, z): t[0] = e_phi, t[1] = e_r, t[2] = e_theta (Gram-Schmidt order)
+  Real t[3][3];
+  t[0][0] = 0.0; t[0][1] = x;   t[0][2] = 0.0;
+  t[1][0] = x;   t[1][1] = 0.0; t[1][2] = z;
+  t[2][0] = x*z; t[2][1] = 0.0; t[2][2] = -x*x;
+  for (int n = 0; n < 3; ++n) {
+    for (int o = 0; o < n; ++o) {
+      Real dot = 0.0;
+      for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) dot += g[a][b]*t[n][a]*t[o][b];
+      for (int a = 0; a < 3; ++a) t[n][a] -= dot*t[o][a];
+    }
+    Real nn = 0.0;
+    for (int a = 0; a < 3; ++a)
+    for (int b = 0; b < 3; ++b) nn += g[a][b]*t[n][a]*t[n][b];
+    for (int a = 0; a < 3; ++a) t[n][a] /= Kokkos::sqrt(nn);
+  }
+  re = 0.0; im = 0.0;
+  for (int a = 0; a < 3; ++a)
+  for (int b = 0; b < 3; ++b) {
+    const Real qr = t[2][a]*t[2][b] - t[0][a]*t[0][b];      // Re, Im of q^a q^b
+    const Real qi = -t[2][a]*t[0][b] - t[0][a]*t[2][b];
+    re += -0.5*(E[a][b]*qr + B[a][b]*qi);
+    im += -0.5*(E[a][b]*qi - B[a][b]*qr);
+  }
+  const Real r = Kokkos::sqrt(x*x + z*z);
+  re *= r;
+  im *= r;
+}
+
+// M2e B2: Z4cWeyl (Cartoon cache, polar axis = mesh x2) on the exact data
+void TestWeyl(MeshBlockPack *pmbp, ParameterInput *pin, const int which,
+              const char *tag) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je, ks = indcs.ks;
+  const int nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  const RegionIndcs indcs_ = indcs;
+  const Real spin = pin->GetOrAddReal("problem", "bh_spin", 0.6);
+  const Real zc = pin->GetOrAddReal("problem", "bh_zc", -4.0);
+
+  FillExactVacuum(pmbp, which, spin, zc, false);
+  switch (indcs.ng) {
+    case 2: pmbp->pz4c->Z4cWeyl<2>(pmbp); break;
+    case 3: pmbp->pz4c->Z4cWeyl<3>(pmbp); break;
+    case 4: pmbp->pz4c->Z4cWeyl<4>(pmbp); break;
+  }
+
+  auto weyl = pmbp->pz4c->weyl;
+  Real e[4] = {0.0, 0.0, 0.0, 0.0};   // error re, im; size re, im
+  for (int q = 0; q < 4; ++q) {
+    Kokkos::parallel_reduce("cartoon_test_weyl",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, is},
+                                             {nmb, je+1, ie+1}),
+    KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+      Real x1, x2, x3;
+      Z4cCartesianPos(kAx, size.d_view(m), indcs_, ks, j, i, x1, x2, x3);
+      Real re, im;
+      RefPsi4(which, spin, zc, x1, x2, re, im);   // physical (x, 0, z) = mesh (x1, x2)
+      Real v;
+      if (q == 0) {
+        v = weyl.rpsi4(m,ks,j,i) - re;
+      } else if (q == 1) {
+        v = weyl.ipsi4(m,ks,j,i) - im;
+      } else {
+        v = (q == 2) ? re : im;
+      }
+      // a NaN must not be lost in the max
+      mx = Kokkos::fmax(mx, Kokkos::isfinite(v) ? Kokkos::fabs(v) : 1.0e30);
+    }, Kokkos::Max<Real>(e[q]));
+  }
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, e, 4, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  if (global_variable::my_rank == 0) {
+    std::printf("CARTOON_RESULT err_psi4re_%s %.17e all\n", tag, e[0]);
+    std::printf("CARTOON_RESULT err_psi4im_%s %.17e all\n", tag, e[1]);
+    std::printf("CARTOON_RESULT max_psi4re_%s %.17e all\n", tag, e[2]);
+    std::printf("CARTOON_RESULT max_psi4im_%s %.17e all\n", tag, e[3]);
   }
 }
 
@@ -855,6 +1072,12 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
       case 3: TestFastFlowPoint<3>(pmbp); break;
       case 4: TestFastFlowPoint<4>(pmbp); break;
     }
+  }
+
+  // 8. M2e B2: Weyl scalars under Cartoon
+  if (pin->GetOrAddBoolean("problem", "m2e", true)) {
+    TestWeyl(pmbp, pin, 0, "schw");
+    TestWeyl(pmbp, pin, 1, "kerr");
   }
 
   // gates: the exact checks

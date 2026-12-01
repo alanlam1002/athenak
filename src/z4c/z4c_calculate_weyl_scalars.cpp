@@ -28,6 +28,12 @@ namespace z4c {
 // \brief compute the weyl scalars given the adm variables and matter state
 //
 // This function operates only on the interior points of the MeshBlock
+//
+// 2D Cartoon (M2e B2): the ADM set is filled into its cache (u_adm_cart) and g_ij, K_ij
+// are read there on plane k (y spacing dx1, D-001), so the x3 derivatives have the same
+// FD order as the others; the scalars are written at the mesh index kw = k - koff, as in
+// ADMConstraints. The fill is done here because ADMConstraints may skip it (D-025). The
+// polar axis of the tetrad is the symmetry axis, mesh x2 (physical z, D-017).
 template <int NGHOST>
 void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
   // capture variables for the kernel
@@ -38,19 +44,31 @@ void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
   int &ks = indcs.ks; int &ke = indcs.ke;
   int nmb = pmbp->nmb_thispack;
 
-  auto &adm = pmbp->padm->adm;
+  const CartoonMode cmode = pmbp->pz4c->opt.cartoon;
+  const bool cartoon = pmbp->pz4c->IsCartoon();
+  if (cartoon) pmbp->pz4c->CartoonFillADM(pmbp);
+  const int koff = cartoon ? indcs.ng - ks : 0;
+  // the ADM fields read below (g_ij, K_ij): the mesh arrays, or the Cartoon cache
+  ADM_vars adm;
+  if (cartoon) {
+    adm = pmbp->pz4c->adm_cart;
+  } else {
+    adm.g_dd = pmbp->padm->adm.g_dd;
+    adm.vK_dd = pmbp->padm->adm.vK_dd;
+  }
   auto &weyl = pmbp->pz4c->weyl;
   auto &u_weyl = pmbp->pz4c->u_weyl;
   Kokkos::deep_copy(u_weyl, 0.);
-  const CartoonMode cmode = pmbp->pz4c->opt.cartoon;
 
-  par_for("z4c_weyl_scalar",DevExeSpace(),0,nmb-1,ks,ke,js,je,is,ie,
+  par_for("z4c_weyl_scalar",DevExeSpace(),0,nmb-1,ks+koff,ke+koff,js,je,is,ie,
   KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    // mesh (write) index; k reads adm (the cache under Cartoon)
+    const int kw = k - koff;
     // Simplify constants (2 & sqrt 2 factors) featured in re/im[psi4]
     const Real FR4 = 0.25;
     // position in mesh component order (D-017)
     Real x1v, x2v, x3v;
-    Z4cCartesianPos(cmode, size.d_view(m), indcs, k, j, i, x1v, x2v, x3v);
+    Z4cCartesianPos(cmode, size.d_view(m), indcs, kw, j, i, x1v, x2v, x3v);
 
     // Scalars
     Real detg = 0.0;         // det(g)
@@ -125,7 +143,9 @@ void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
       }
     }
 
-    Real idx[] = {1/size.d_view(m).dx1, 1/size.d_view(m).dx2, 1/size.d_view(m).dx3};
+    // Cartoon: the ghost planes in the x3 index are spaced dx1 (D-001)
+    Real idx[] = {1/size.d_view(m).dx1, 1/size.d_view(m).dx2,
+                  cartoon ? 1/size.d_view(m).dx1 : 1/size.d_view(m).dx3};
     // -----------------------------------------------------------------------------------
     // derivatives
     //
@@ -250,18 +270,32 @@ void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
     //     uvec = radial vec
     //     vvec = theta vec
     //     wvec = phi vec
-    Real xx = x1v;
-    if(SQR(x1v) +  SQR(x2v) < 1e-10)
-      xx = xx + 1e-8;
-    uvec(0) = xx;
-    uvec(1) = x2v;
-    uvec(2) = x3v;
-    vvec(0) = xx*x3v;
-    vvec(1) = x2v*x3v;
-    vvec(2) = -SQR(xx)-SQR(x2v);
-    wvec(0) = x2v*-1.0;
-    wvec(1) = xx;
-    wvec(2) = 0.0;
+    if (cartoon) {
+      // physical (x, y, z) = mesh (x1, -x3, x2) (D-017): theta vec (xz, yz, -x^2-y^2) and
+      // phi vec (-y, x, 0) in mesh components. Cell centres have x1 != 0.
+      uvec(0) = x1v;
+      uvec(1) = x2v;
+      uvec(2) = x3v;
+      vvec(0) = x1v*x2v;
+      vvec(1) = -SQR(x1v)-SQR(x3v);
+      vvec(2) = x3v*x2v;
+      wvec(0) = x3v;
+      wvec(1) = 0.0;
+      wvec(2) = -x1v;
+    } else {
+      Real xx = x1v;
+      if(SQR(x1v) +  SQR(x2v) < 1e-10)
+        xx = xx + 1e-8;
+      uvec(0) = xx;
+      uvec(1) = x2v;
+      uvec(2) = x3v;
+      vvec(0) = xx*x3v;
+      vvec(1) = x2v*x3v;
+      vvec(2) = -SQR(xx)-SQR(x2v);
+      wvec(0) = x2v*-1.0;
+      wvec(1) = xx;
+      wvec(2) = 0.0;
+    }
 
     //Gram-Schmidt orthonormalisation with spacetime metric.
 
@@ -372,24 +406,24 @@ void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
 
     for(int a = 0; a < 3; ++a) {
       for(int b = 0; b < 3; ++b) {
-        weyl.rpsi4(m,k,j,i) += - FR4 * Riemm4_dd(a,b) * (
+        weyl.rpsi4(m,kw,j,i) += - FR4 * Riemm4_dd(a,b) * (
           vvec(a) * vvec(b) - (-wvec(a) * (-wvec(b)))
         );
-        weyl.ipsi4(m,k,j,i) += - FR4 * Riemm4_dd(a,b) * (
+        weyl.ipsi4(m,kw,j,i) += - FR4 * Riemm4_dd(a,b) * (
           -vvec(a) * wvec(b) - wvec(a)*vvec(b)
         );
         for(int c = 0; c < 3; ++c) {
-          weyl.rpsi4(m,k,j,i) += 0.5 * Riemm4_ddd(a,c,b) * uvec(c) * (
+          weyl.rpsi4(m,kw,j,i) += 0.5 * Riemm4_ddd(a,c,b) * uvec(c) * (
             vvec(a) * vvec(b) - (-wvec(a)*(-wvec(b)))
           );
-          weyl.ipsi4(m,k,j,i) += 0.5 * Riemm4_ddd(a,c,b) * uvec(c) * (
+          weyl.ipsi4(m,kw,j,i) += 0.5 * Riemm4_ddd(a,c,b) * uvec(c) * (
             -vvec(a) * wvec(b) - wvec(a)*vvec(b)
           );
           for(int d = 0; d < 3; ++d) {
-            weyl.rpsi4(m,k,j,i) += -FR4 * (Riemm4_dddd(d,a,c,b) * uvec(d) * uvec(c)) * (
+            weyl.rpsi4(m,kw,j,i) += -FR4 * (Riemm4_dddd(d,a,c,b) * uvec(d) * uvec(c)) * (
               vvec(a) * vvec(b) - (-wvec(a)*(-wvec(b)))
             );
-            weyl.ipsi4(m,k,j,i) += -FR4 * (Riemm4_dddd(d,a,c,b) * uvec(d) * uvec(c)) * (
+            weyl.ipsi4(m,kw,j,i) += -FR4 * (Riemm4_dddd(d,a,c,b) * uvec(d) * uvec(c)) * (
               -vvec(a) * wvec(b) - wvec(a)*vvec(b)
             );
           }
@@ -397,8 +431,8 @@ void Z4c::Z4cWeyl(MeshBlockPack *pmbp) {
       }
     }
     Real r = std::sqrt(SQR(x1v) +  SQR(x2v) + SQR(x3v));
-    weyl.rpsi4(m,k,j,i) *= r;
-    weyl.ipsi4(m,k,j,i) *= r;
+    weyl.rpsi4(m,kw,j,i) *= r;
+    weyl.ipsi4(m,kw,j,i) *= r;
   });
 }
 

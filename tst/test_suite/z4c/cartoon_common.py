@@ -21,6 +21,9 @@ M2a (chat/0009), same runs with the production stencil:
 M2f (chat/0010, chat/0013): the FastFlow Cartoon point evaluation at rho = 0.03 ... 10 dx1
 against the analytic field: g, K at order 2 ng, d_k g at 2 ng - 1, the near-axis
 (rho < dx1) derivative error no larger than twice the error away from the axis.
+M2e B2 (chat/0023): r psi4 from Z4cWeyl on Schwarzschild and Kerr-Schild data (hole off
+the tetrad origin) against a physical-frame electric/magnetic-Weyl reference: Re and Im
+at the FD order 2(ng-1); Im psi4 = 0 for Schwarzschild.
 Measured orders (N = 32 -> 64; CPU and PVC agree to round-off) are in the 1C report;
 the thresholds below sit 0.3-0.6 under them.
 """
@@ -137,3 +140,30 @@ def check_m2f_point(ng):
         assert o[k] >= 2 * ng - 1 - 0.5, (k, o)
     # measured axis/far at N = 64: 0.91 (ng 2), 0.92 (3), 0.93 (4)
     assert rs[2]["err_ffdg_axis"] <= 2.0 * rs[2]["err_ffdg_far"], rs[2]
+
+
+M2E_WEYL_KEYS = ("err_psi4re_schw", "err_psi4re_kerr", "err_psi4im_kerr")
+
+
+def check_m2e_weyl(ng):
+    """Z4cWeyl under Cartoon: FD order against the reference. The reference must not be
+    small (Im psi4 for Kerr tests the handedness of the tetrad and of K).
+    For ng = 4 the errors at N = 64 are 3e-12 ... 8e-12, at the noise floor of the kernel
+    and the reference (N = 128 does not reduce them by 2^6: 1e-12 ... 7e-12), so the order
+    is taken from N = 16 -> 32 and the N = 64 error has an absolute bound."""
+    npt = 2 * ng + 1
+    rs = []
+    for n in NS:
+        rc, out, res = run(ng, npt, n)
+        assert rc == 0 and "CARTOON_TEST PASS" in out, out[-3000:]
+        rs.append(res)
+    c = 0 if ng == 4 else 1
+    o = {k: math.log2(rs[c][k] / rs[c + 1][k]) for k in M2E_WEYL_KEYS}
+    for k in M2E_WEYL_KEYS:
+        assert o[k] >= 2 * (ng - 1) - 0.3, (k, o)
+    for k in M2E_WEYL_KEYS:
+        ref = rs[2][k.replace("err_", "max_")]
+        assert ref > 1.0e-4 and rs[2][k] < 1.0e-2 * ref, (k, rs[2])
+    assert rs[2]["err_psi4im_schw"] <= 1.0e-10, rs[2]
+    if ng == 4:
+        assert max(rs[2][k] for k in M2E_WEYL_KEYS) <= 3.0e-11, rs[2]

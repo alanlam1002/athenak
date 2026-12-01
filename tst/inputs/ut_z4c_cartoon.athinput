@@ -51,6 +51,13 @@ cartoon_ydiss = false  # default; Cartoon itself needs no switch
 nrad_wave_extraction = 1    # M2e B3: psi4 extraction test on this sphere
 extraction_radius_0  = 0.5
 extraction_ntheta    = 32
+# M2e B4: trackers on the axis (mesh coordinates: y = x2); 0.0 is a MeshBlock face
+co_0_type = BH
+co_0_y    = 0.31
+co_1_type = BH
+co_1_y    = 0.0
+co_2_type = BH
+co_2_y    = -0.47
 
 <problem>
 pgen_name  = z4c_cartoon_test
@@ -65,6 +72,7 @@ m2e        = true   # M2e: Weyl scalars (Schwarzschild, Kerr-Schild as above)
 bh_spin    = 0.6
 bh_zc      = -4.0
 m2e_wave   = true   # M2e B3: psi4 extraction (analytic modes, linear l = 2 wave)
+m2e_track  = true   # M2e B4: trackers on the axis
 wave_omega = 5.0    # linear wave: frequency and amplitude
 wave_amp   = 1.0e-4
 kerr_flip_k_odd = false  # negative control: inconsistent sign on K's odd-y components

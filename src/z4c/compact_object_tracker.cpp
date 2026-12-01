@@ -29,10 +29,11 @@
 #include "coordinates/adm.hpp"
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
+#include "z4c/fastflow_cartoon.hpp"
 
 //----------------------------------------------------------------------------------------
 CompactObjectTracker::CompactObjectTracker(Mesh *pmesh, ParameterInput *pin, int n):
-              owns_compact_object{false}, vel{NAN, NAN, NAN},
+              cartoon{false}, owns_compact_object{false}, vel{NAN, NAN, NAN},
               pmesh{pmesh}, out_every{1}, pos{NAN, NAN, NAN} {
   std::string nstr = std::to_string(n);
   std::string ofname = pin->GetString("job", "basename") + ".";
@@ -74,6 +75,18 @@ CompactObjectTracker::CompactObjectTracker(Mesh *pmesh, ParameterInput *pin, int
 
   out_every = pin->GetOrAddInteger("z4c", "co_" + nstr + "_out_every", 1);
 
+  // 2D Cartoon (M2e B4): same mode rule as Z4c::CartoonSetup (D-014). As for the FastFlow
+  // centers, the co_N_x/y/z keys are mesh coordinates and the axis is mesh x2.
+  cartoon = (pmesh->coord_general == CoordinateGeneral::cylindrical_axisym);
+  if (cartoon && (type != BlackHole || mode != ODE || pos[0] != 0.0 || pos[2] != 0.0)) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+              << std::endl << "compact-object tracker " << nstr << " under 2D Cartoon "
+              << "needs co_" << nstr << "_type = BH, tracker_mode = ode and a position "
+              << "on the symmetry axis (mesh x2): co_" << nstr << "_x = co_" << nstr
+              << "_z = 0; co_" << nstr << "_y is physical z (D-017)" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
   if (0 == global_variable::my_rank) {
     ofile.open(ofname.c_str());
 
@@ -84,6 +97,9 @@ CompactObjectTracker::CompactObjectTracker(Mesh *pmesh, ParameterInput *pin, int
     }
     ofile << std::endl;
 
+    if (cartoon) {
+      ofile << "# 2D Cartoon: physical (x, y, z) = mesh (x1, -x3, x2)" << std::endl;
+    }
     ofile << "# 1:iter 2:time 3:x 4:y 5:z 6:vx 7:vy 8:vz\n";
     ofile << std::flush;
     ofile << std::setprecision(19);
@@ -94,7 +110,49 @@ CompactObjectTracker::CompactObjectTracker(Mesh *pmesh, ParameterInput *pin, int
 CompactObjectTracker::~CompactObjectTracker() { }
 
 //----------------------------------------------------------------------------------------
+//! \fn void CompactObjectTracker::CartoonAxisVelocity
+//! \brief 2D Cartoon (M2e B4): on the axis only beta^(mesh x2) is nonzero (axisymmetry),
+//! so the transverse velocity is set to 0 and the object stays on the axis exactly. The
+//! x1 < 0 half of the stencil is the axis ghosts of u0 (filled by the physical BCs).
+
+template <int NGHOST>
+void CompactObjectTracker::CartoonAxisVelocity(MeshBlockPack *pmbp) {
+  const RegionIndcs indcs = pmbp->pmesh->mb_indcs;
+  auto size = pmbp->pmb->mb_size;
+  auto u0 = pmbp->pz4c->u0;
+  const int nmb = pmbp->nmb_thispack;
+  const int ib = z4c::Z4c::I_Z4C_BETAY;   // mesh x2 component
+  const auto &ms = pmbp->pmesh->mesh_size;
+  const Real x2 = pos[1], x3plane = 0.5*(ms.x3min + ms.x3max);
+  Real beta = 0.0;
+  int nfound = 0;
+  Kokkos::parallel_reduce("cartoon_tracker", Kokkos::RangePolicy<>(DevExeSpace(), 0, 1),
+  KOKKOS_LAMBDA(const int, Real &sum, int &cnt) {
+    Real p[3] = {0.0, x2, x3plane};
+    auto iw = IndicesAndWeights<NGHOST>(indcs, size, p, nmb);
+    if (iw.point_exist) {
+      sum += z4c::CartoonInterp2D<NGHOST>(u0, ib, indcs, iw, -1);
+      ++cnt;
+    }
+  }, Kokkos::Sum<Real>(beta), Kokkos::Sum<int>(nfound));
+  owns_compact_object = (nfound > 0);
+  if (owns_compact_object) {
+    vel[0] = 0.0;
+    vel[1] = -beta;
+    vel[2] = 0.0;
+  }
+}
+
+//----------------------------------------------------------------------------------------
 void CompactObjectTracker::InterpolateVelocity(MeshBlockPack *pmbp) {
+  if (cartoon) {
+    switch (pmbp->pmesh->mb_indcs.ng) {
+      case 2: CartoonAxisVelocity<2>(pmbp); break;
+      case 3: CartoonAxisVelocity<3>(pmbp); break;
+      case 4: CartoonAxisVelocity<4>(pmbp); break;
+    }
+    return;
+  }
   auto &padm = pmbp->padm;
   auto &pmhd = pmbp->pmhd;
   auto &pz4c = pmbp->pz4c;
@@ -249,6 +307,14 @@ void CompactObjectTracker::EvolveTracker(MeshBlockPack *pmbp) {
 //----------------------------------------------------------------------------------------
 void CompactObjectTracker::WriteTracker() {
   if (0 == global_variable::my_rank && 0 == pmesh->ncycle % out_every) {
+    if (cartoon) {
+      // physical frame (D-017); 0.0 - v avoids printing -0
+      ofile << pmesh->ncycle << " " << pmesh->time << " "
+            << pos[0] << " " << 0.0 - pos[2] << " " << pos[1] << " "
+            << vel[0] << " " << 0.0 - vel[2] << " " << vel[1]
+            << std::endl << std::flush;
+      return;
+    }
     ofile << pmesh->ncycle << " "
           << pmesh->time << " "
           << pos[0] << " "

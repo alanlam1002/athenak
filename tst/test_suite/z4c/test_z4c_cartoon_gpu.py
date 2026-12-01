@@ -70,3 +70,18 @@ def test_cartoon_m2e_wave_gpu(ng):
         cc.check_m2e_wave(ng)
     finally:
         testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2e_track_gpu(ng):
+    try:
+        cc.check_m2e_track(ng)
+    finally:
+        testutils.cleanup()
+
+
+def test_cartoon_m2e_track_fatals_gpu():
+    try:
+        cc.check_m2e_track_fatals()
+    finally:
+        testutils.cleanup()

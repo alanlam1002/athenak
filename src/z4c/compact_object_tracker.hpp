@@ -44,6 +44,13 @@ class CompactObjectTracker {
   inline Real GetPos(int a) const {
     return pos[a];
   }
+  //! Get velocity (mesh components)
+  inline Real GetVel(int a) const {
+    return vel[a];
+  }
+  //! 2D Cartoon (M2e B4): shift on the axis at (x1, x2) = (0, pos[1]), 2D stencil
+  template <int NGHOST>
+  void CartoonAxisVelocity(MeshBlockPack *pmbp);
   //! Set the position of the CO
   inline void SetPos(Real npos[NDIM]) {
     std::memcpy(pos, npos, NDIM*sizeof(Real));
@@ -66,6 +73,7 @@ class CompactObjectTracker {
   }
 
  private:
+  bool cartoon;         // 2D Cartoon: object on the axis (mesh x2)
   bool owns_compact_object;
   CompactObjectType type;
   TrackerMode mode;
@@ -76,7 +84,7 @@ class CompactObjectTracker {
   Mesh const *pmesh;
   int out_every;
   std::ofstream ofile;
-  Real pos[NDIM];
+  Real pos[NDIM];       // mesh coordinates (also under 2D Cartoon)
 };
 
 #endif // Z4C_COMPACT_OBJECT_TRACKER_HPP_

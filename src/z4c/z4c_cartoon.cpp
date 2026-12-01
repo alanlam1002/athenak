@@ -285,8 +285,14 @@ void Z4c::CartoonSetup(ParameterInput *pin) {
   }
   // Consumers that would read y-derivatives or Cartesian positions they cannot map yet
   // (Cartoon-aware versions come in M2).
-  if (pin->DoesParameterExist("z4c", "co_0_type")) {
-    fatal("2D Cartoon: compact-object trackers are not supported yet (M2)");
+  // Trackers run (M2e B4, checked in CompactObjectTracker); these users of them do not.
+  if (opt.enable_driftcontrol) {
+    fatal("2D Cartoon: drift control is not supported");
+  }
+  // (read without adding a default, so the parameter dump is unchanged)
+  if (pin->DoesParameterExist("z4c", "dump_horizon_0") &&
+      pin->GetBoolean("z4c", "dump_horizon_0")) {
+    fatal("2D Cartoon: horizon dumps (dump_horizon_N) are not supported");
   }
   const BoundaryFace somm_faces[3] = {BoundaryFace::outer_x1, BoundaryFace::inner_x2,
                                       BoundaryFace::outer_x2};

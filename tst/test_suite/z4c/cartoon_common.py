@@ -27,6 +27,9 @@ at the FD order 2(ng-1); Im psi4 = 0 for Schwarzschild.
 M2e B3 (chat/0023): psi4 extraction (WaveExtr) of an analytic field with l = 2 ... 8
 (m = 0 modes at the interpolation order 2 ng, m != 0 at round-off), and of a linear
 l = 2, m = 0 wave through Z4cWeyl (FD order 2(ng-1) against the closed form).
+M2e B4 (chat/0023): trackers on the axis: velocity -beta^x2 at the interpolation order
+2 ng; transverse components and the position update exact; off-axis positions, walk
+mode, drift control and horizon dumps stop the run.
 Measured orders (N = 32 -> 64; CPU and PVC agree to round-off) are in the 1C report;
 the thresholds below sit 0.3-0.6 under them.
 """
@@ -195,3 +198,40 @@ def check_m2e_wave(ng):
         assert r["max_wx_m"] <= 1.0e-12, r
         assert r["err_wx_ghost"] <= 1.0e-12, r
         assert r["max_wx_teuk"] > 0.1, r
+
+
+def check_m2e_track(ng):
+    """Trackers under Cartoon (the exact parts are gates in the pgen), and the fatals."""
+    npt = 2 * ng + 1
+    rs = []
+    for n in NS:
+        rc, out, res = run(ng, npt, n)
+        assert rc == 0 and "CARTOON_TEST PASS" in out, out[-3000:]
+        rs.append(res)
+    o = math.log2(rs[1]["err_trk_vel"] / rs[2]["err_trk_vel"])
+    assert o >= 2 * ng - 0.5, (o, rs)
+    assert rs[2]["max_trk_vel"] > 1.0e-2, rs[2]
+    with open("ut_z4c_cartoon.co_0.txt") as fh:
+        lines = fh.read().splitlines()
+    assert "physical (x, y, z) = mesh (x1, -x3, x2)" in lines[1], lines
+    row = [float(v) for v in lines[-1].split()]
+    # physical x = y = 0, z = the tracker's mesh x2 (0.31 + dt v)
+    assert row[2] == row[3] == row[5] == row[6] == 0.0 and abs(row[4] - 0.31) < 0.01, row
+
+
+def check_m2e_track_fatals():
+    """Deck variants: each must stop, with its own message."""
+    with open(DECK) as fh:
+        deck = fh.read()
+    cases = (("co_0_x = 0.1", "on the symmetry axis"),
+             ("co_0_z = 0.1", "on the symmetry axis"),
+             ("tracker_mode = walk", "tracker_mode = ode"),
+             ("enable_driftcontrol = true", "drift control is not supported"),
+             ("dump_horizon_0 = true", "horizon dumps"))
+    for line, msg in cases:
+        name = "ut_z4c_cartoon_fatal.athinput"
+        with open(name, "w") as fh:
+            fh.write(deck.replace("co_0_type = BH\n", f"co_0_type = BH\n{line}\n", 1))
+        proc = subprocess.run(["./athena", "-i", name], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+        assert proc.returncode != 0 and msg in proc.stdout, (line, proc.stdout[-2000:])

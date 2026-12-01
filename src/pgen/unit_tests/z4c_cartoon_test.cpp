@@ -77,6 +77,12 @@
 //!      difference of the two removes the O(a^2) terms. Exact r psi4 in closed form:
 //!        err_wx_teuk    error over all (l, m) / the exact (2, 0) mode    (FD order)
 //!        max_wx_teuk    the exact (2, 0) mode / a (must not be 0)
+//!
+//! M2e B4 (chat/0023) adds the trackers (trackers of the deck, on the axis): beta^x2 of
+//! the rotating field, axis ghosts from CartoonAxisBC, then one position update:
+//!        err_trk_vel  max |v + beta(0, x2)|          (interpolation order 2 ng)
+//!        max_trk_vel  largest |beta(0, x2)|          (must not be 0)
+//!        err_trk_pos  x1, x3, their velocities, and x2 - (x2_0 + dt v) (gate)
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +100,7 @@
 #include "coordinates/adm.hpp"
 #include "coordinates/cartesian_ks.hpp"
 #include "z4c/z4c.hpp"
+#include "z4c/compact_object_tracker.hpp"
 #include "z4c/z4c_pos.hpp"
 #include "z4c/fastflow_cartoon.hpp"
 
@@ -1035,6 +1042,57 @@ Real TestWaveExtr(MeshBlockPack *pmbp, ParameterInput *pin) {
   return std::fmax(em, eg);
 }
 
+// M2e B4: trackers on the axis. Returns the exact error (position update, transverse
+// components).
+Real TestTrackers(Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  Z4c *pz4c = pmbp->pz4c;
+  const RegionIndcs indcs_ = pm->mb_indcs;
+  const int ks = indcs_.ks, nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  auto u0 = pz4c->u0;
+  const int n1 = u0.extent_int(4), n2 = u0.extent_int(3);
+  par_for("cartoon_test_trk", DevExeSpace(), 0, nmb-1, 0, n2-1, 0, n1-1,
+  KOKKOS_LAMBDA(const int m, const int j, const int i) {
+    Real x, z, yp;
+    Z4cCartesianPos(kAx, size.d_view(m), indcs_, 0, j, i, x, z, yp);
+    Real a[Z4c::nz4c];
+    AnalyticState<Real>(x, 0.0, z, a);
+    for (int n = 0; n < Z4c::nz4c; ++n) u0(m,n,ks,j,i) = (x > 0.0) ? a[n] : 1.0e30;
+  });
+  pz4c->CartoonAxisBC(pmbp, u0, Z4c::CartoonParityTable());
+
+  const Real dt_save = pm->dt;
+  pm->dt = 0.01;
+  Real ev = 0.0, mv = 0.0, ep = 0.0;
+  auto upd = [](Real &mx, const Real v) {   // a NaN must not be lost in the max
+    mx = std::fmax(mx, std::isfinite(v) ? std::fabs(v) : 1.0e30);
+  };
+  for (auto &pt : pz4c->ptracker) {
+    const Real z0 = pt->GetPos(1);
+    Real a[Z4c::nz4c];
+    AnalyticState<Real>(0.0, 0.0, z0, a);
+    const Real beta = a[Z4c::I_Z4C_BETAX + MeshComp(2)];
+    pt->InterpolateVelocity(pmbp);
+    pt->EvolveTracker(pmbp);   // also gives every rank the owner's position, velocity
+    pt->WriteTracker();
+    upd(ev, pt->GetVel(1) + beta);
+    upd(mv, beta);
+    upd(ep, pt->GetPos(1) - (z0 + pm->dt*pt->GetVel(1)));
+    for (int d = 0; d < 3; d += 2) {
+      upd(ep, pt->GetPos(d));
+      upd(ep, pt->GetVel(d));
+    }
+  }
+  pm->dt = dt_save;
+  if (global_variable::my_rank == 0) {
+    std::printf("CARTOON_RESULT err_trk_vel %.17e all\n", ev);
+    std::printf("CARTOON_RESULT max_trk_vel %.17e all\n", mv);
+    std::printf("CARTOON_RESULT err_trk_pos %.17e all\n", ep);
+  }
+  return ep;
+}
+
 // M2f: FastFlow Cartoon point evaluation against the rotating analytic field
 template <int NG>
 void TestFastFlowPoint(MeshBlockPack *pmbp) {
@@ -1324,15 +1382,23 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
     ewxm = TestWaveExtr(pmbp, pin);
   }
 
+  // 10. M2e B4: compact-object trackers (needs co_0_type)
+  Real etrk = 0.0;
+  if (!pz4c->ptracker.empty() && pin->GetOrAddBoolean("problem", "m2e_track", true)) {
+    etrk = TestTrackers(pmy_mesh_);
+  }
+
   // gates: the exact checks
   int nmax;
   const Real ea = MaxOf(eaxis, nmax);
   bool ok = (ea <= tol_exact) && (exc <= tol_exact) && (epos <= tol_exact) &&
-            (eadm <= tol_exact) && (ewxm <= tol_exact);
+            (eadm <= tol_exact) && (ewxm <= tol_exact) &&
+            (etrk <= tol_exact);
   if (global_variable::my_rank == 0) {
     std::printf("CARTOON_TEST %s err_axis=%.3e (%s) err_xcheck=%.3e err_pos=%.3e "
-                "err_adm2z4c=%.3e err_wx_exact=%.3e tol=%.1e\n", ok ? "PASS" : "FAIL", ea,
-                Z4c::Z4c_names[nmax], exc, epos, eadm, ewxm, tol_exact);
+                "err_adm2z4c=%.3e err_wx_exact=%.3e err_trk_pos=%.3e "
+                "tol=%.1e\n", ok ? "PASS" : "FAIL", ea, Z4c::Z4c_names[nmax], exc, epos,
+                eadm, ewxm, etrk, tol_exact);
   }
   if (!ok) std::exit(EXIT_FAILURE);
 }

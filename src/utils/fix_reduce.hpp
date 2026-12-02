@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -164,6 +165,69 @@ void FixSum(MeshBlockPack *pmbp, const F &f, Real out[N], int *overflow = nullpt
 #endif
   for (int n = 0; n < N; ++n) out[n] = ToReal(&tot[3*n], ebits[n]);
   if (overflow != nullptr) *overflow = bad ? 1 : 0;
+}
+
+//! exact, order-independent weighted histograms (the same limbs as FixSum): f(m, k, j, i,
+//! bin, w) fills K (bin, weight) pairs for one cell (bin < 0: none); out[b] = sum of the
+//! weights in bin b over all cells and ranks. One scale for all bins, from the global max
+//! of |w| over cells (each term < 2^-14 after scaling; a bin holds <= 2^24 terms per block).
+template <int K, class F>
+void FixHist(MeshBlockPack *pmbp, const int nbin, const F &f, std::vector<Real> &out) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nmb = pmbp->nmb_thispack;
+  const int nkji = nx3*nx2*nx1, nji = nx2*nx1;
+  Real wmax = 0.0;
+  Kokkos::parallel_reduce("fixhist_max", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
+  KOKKOS_LAMBDA(const int idx, Real &a) {
+    const int m = idx/nkji;
+    const int k = (idx - m*nkji)/nji + ks;
+    const int j = (idx - m*nkji - (k - ks)*nji)/nx1 + js;
+    const int i = idx - m*nkji - (k - ks)*nji - (j - js)*nx1 + is;
+    int b[K]; Real w[K];
+    f(m, k, j, i, b, w);
+    for (int q = 0; q < K; ++q) {
+      if (b[q] >= 0 && Kokkos::isfinite(w[q]) && Kokkos::fabs(w[q]) > a) a = Kokkos::fabs(w[q]);
+    }
+  }, Kokkos::Max<Real>(wmax));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &wmax, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  int ex = 0;
+  if (wmax > 0.0) std::frexp(wmax, &ex);
+  const int e = ex + 14;
+  const Real sc = std::ldexp(1.0, -e);
+  LimbView lb("fixhist_limbs", nmb, nbin, 3);
+  Kokkos::parallel_for("fixhist_sum", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
+  KOKKOS_LAMBDA(const int idx) {
+    const int m = idx/nkji;
+    const int k = (idx - m*nkji)/nji + ks;
+    const int j = (idx - m*nkji - (k - ks)*nji)/nx1 + js;
+    const int i = idx - m*nkji - (k - ks)*nji - (j - js)*nx1 + is;
+    int b[K]; Real w[K];
+    f(m, k, j, i, b, w);
+    for (int q = 0; q < K; ++q) {
+      if (b[q] >= 0 && b[q] < nbin && w[q] != 0.0 && Kokkos::isfinite(w[q])) {
+        SplitAdd(lb, m, b[q], w[q]*sc);
+      }
+    }
+  });
+  auto hl = Kokkos::create_mirror_view_and_copy(HostMemSpace(), lb);
+  std::vector<int64_t> tot(3*static_cast<size_t>(nbin), 0);
+  for (int n = 0; n < nbin; ++n) {
+    int64_t l[3] = {0, 0, 0};
+    for (int m = 0; m < nmb; ++m) {
+      for (int q = 0; q < 3; ++q) l[q] += hl(m, n, q);
+    }
+    Normalize(l);
+    for (int q = 0; q < 3; ++q) tot[3*n + q] = l[q];
+  }
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, tot.data(), 3*nbin, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  out.assign(nbin, 0.0);
+  for (int n = 0; n < nbin; ++n) out[n] = ToReal(&tot[3*n], e);
 }
 
 //! the global max of v over the cells where v is finite, and the smallest key holding it;

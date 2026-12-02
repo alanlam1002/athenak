@@ -7,7 +7,8 @@
 //!   tde_moments  research R-297: mass multipoles, their momentum-based first time
 //!                derivatives, the current quadrupole, linear and angular momentum, about
 //!                the hole (H) and about the stellar centroid (C);
-//!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars.
+//!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
+//!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota).
 //! Off unless such an output block exists. Diagnostic only: everything here READS u0, w0,
 //! the ADM metric and the excision mask (no write to any solution array, no C2P, no
 //! exchange), so the solution is bitwise the same with the outputs on or off.
@@ -40,6 +41,7 @@
 //!    first pass relative to (x_m, v_m) (R-297 item 4: no total-minus-orbit cancellation);
 //!    the residual first moments sum D (x-c), sum D (v-v_c) are output as the correction size.
 
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,7 @@ struct TDERedParams {
   Real rho_excl = 0.0, zone_r = 0.0, zone_rho = 0.0, sh_r = 0.0, sh_rho = 0.0;
   Real rloc = 2.0, rholoc = 0.0;
   Real flux_r1 = 6.0, flux_r2 = 20.0, flux_dr = 2.0, mass_r = 6.0;
+  Real hist_rcut = 3.0, hist_dE = 0.677/(16.4*16.4);
 };
 TDERedParams tde_red;
 
@@ -152,6 +155,12 @@ void TDEReductionInit(ParameterInput *pin) {
   tde_red.flux_r2 = pin->GetOrAddReal("problem", "red_flux_r2", 20.0);
   tde_red.flux_dr = pin->GetOrAddReal("problem", "red_flux_dr", 2.0);
   tde_red.mass_r = pin->GetOrAddReal("problem", "red_mass_r", 6.0);
+  tde_red.hist_rcut = pin->GetOrAddReal("problem", "red_hist_rcut", 3.0);
+  {
+    const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.677);
+    const Real rt = pin->GetOrAddReal("problem", "red_rt", 16.4);
+    tde_red.hist_dE = rs/(rt*rt);
+  }
   tde_red.init = true;
 }
 
@@ -448,16 +457,115 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   L.push_back("ovf"); V.push_back(static_cast<Real>(ovf));
 }
 
+//------------------------------------------------------------------------------------------
+// tde_dmde (R-298 Tier 2 item 4): mass histograms (exact sums, fixred::FixHist) of the
+// hole-frame E = -u_t - 1 and E_B = -h u_t - 1 in units of dE = red_rstar/red_rt^2 (default
+// 0.677/16.4^2, as tde_dmde.py), over the non-excluded cells with r_BH >= red_hist_rcut
+// (default 3, tde_dmde.py's --rcut), plus 2D (E, l_z) and (E, cos iota), l = X x u (u_i =
+// S_i/(D h), the specific angular momentum about the hole), cos iota = l_z/|l| (the orbit's
+// normal is z). Bins (x = E/dE):
+//   1D (102): [-4, 4) in 0.1 (80; b = 0..79), then x >= 4 in octaves [4 2^k, 4 2^(k+1)),
+//     k = 0..9 (80..89), x >= 4096 (90); x < -4 likewise mirrored (91..100), x < -4096 (101).
+//   2D: E coarse [-4, 4) in 0.2 (40) + below (40) + above (41) = 42; l_z [-8, 8) in 0.5 (32)
+//     + below (32) + above (33) = 34; cos iota [-1, 1] in 0.1 (20).
+//   layout: hE 0..101, hEB 102..203, hEl 204 + 42-major (e*34 + l), hEc 1632 + (e*20 + c).
+constexpr int kH1 = 102, kHE = 42, kHL = 34, kHC = 20;
+constexpr int kHoffEB = kH1, kHoffEl = 2*kH1, kHoffEc = 2*kH1 + kHE*kHL;
+constexpr int kHtot = kHoffEc + kHE*kHC;
+
+KOKKOS_INLINE_FUNCTION int BinE1(const Real x) {
+  if (!(x == x)) return -1;
+  if (x >= -4.0 && x < 4.0) {
+    int b = static_cast<int>(Kokkos::floor((x + 4.0)*10.0));
+    return b < 0 ? 0 : (b > 79 ? 79 : b);
+  }
+  const Real a = Kokkos::fabs(x);
+  int k = static_cast<int>(Kokkos::floor(Kokkos::log2(a/4.0)));
+  if (k < 0) k = 0;
+  if (k > 10) k = 10;
+  return (x > 0.0 ? 80 : 91) + k;
+}
+KOKKOS_INLINE_FUNCTION int BinUniform(const Real x, const Real lo, const Real w, const int n) {
+  // n bins of width w from lo, then below (n) and above (n + 1)
+  if (!(x == x)) return -1;
+  if (x < lo) return n;
+  int b = static_cast<int>(Kokkos::floor((x - lo)/w));
+  return b >= n ? n + 1 : b;
+}
+
+void DmdeLabels(std::vector<std::string> &L) {
+  auto e1 = [](int b) {
+    char buf[48];
+    if (b < 80) {
+      std::snprintf(buf, sizeof(buf), "[%.1f,%.1f)", -4.0 + 0.1*b, -4.0 + 0.1*(b + 1));
+    } else if (b < 91) {
+      const int k = b - 80;
+      if (k < 10) std::snprintf(buf, sizeof(buf), "[%g,%g)", 4.0*(1 << k), 4.0*(1 << (k + 1)));
+      else std::snprintf(buf, sizeof(buf), "[4096,inf)");
+    } else {
+      const int k = b - 91;
+      if (k < 10) std::snprintf(buf, sizeof(buf), "(%g,%g]", -4.0*(1 << (k + 1)), -4.0*(1 << k));
+      else std::snprintf(buf, sizeof(buf), "(-inf,-4096]");
+    }
+    return std::string(buf);
+  };
+  for (int b = 0; b < kH1; ++b) L.push_back("hE" + e1(b));
+  for (int b = 0; b < kH1; ++b) L.push_back("hEB" + e1(b));
+  for (int e = 0; e < kHE; ++e) for (int l = 0; l < kHL; ++l) {
+    L.push_back("hEl_e" + std::to_string(e) + "_l" + std::to_string(l));
+  }
+  for (int e = 0; e < kHE; ++e) for (int c = 0; c < kHC; ++c) {
+    L.push_back("hEc_e" + std::to_string(e) + "_c" + std::to_string(c));
+  }
+}
+
+void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  const TDECellAccess A = TDEAccess(pm);
+  const Real rcut = tde_red.hist_rcut, idE = 1.0/tde_red.hist_dE;
+  std::vector<Real> h;
+  fixred::FixHist<4>(pmbp, kHtot, KOKKOS_LAMBDA(int m, int k, int j, int i, int *b, Real *w) {
+    for (int q = 0; q < 4; ++q) { b[q] = -1; w[q] = 0.0; }
+    TDECell c; A.Get(m, k, j, i, c);
+    if (!c.ok || c.r < rcut) return;
+    const Real dm = c.D*c.dV;
+    const Real x = c.E*idE, xb = c.EB*idE;
+    Real u[3];
+    for (int a = 0; a < 3; ++a) u[a] = c.S[a]/(c.D*c.h);
+    const Real lx = c.X[1]*u[2] - c.X[2]*u[1], ly = c.X[2]*u[0] - c.X[0]*u[2];
+    const Real lz = c.X[0]*u[1] - c.X[1]*u[0];
+    const Real ll = sqrt(lx*lx + ly*ly + lz*lz);
+    const int ec = BinUniform(x, -4.0, 0.2, 40);
+    b[0] = BinE1(x); w[0] = dm;
+    const int bb = BinE1(xb);
+    b[1] = bb < 0 ? -1 : kHoffEB + bb; w[1] = dm;
+    const int lb = BinUniform(lz, -8.0, 0.5, 32);
+    b[2] = (ec < 0 || lb < 0) ? -1 : kHoffEl + ec*kHL + lb; w[2] = dm;
+    if (ll > 0.0) {
+      int cb = static_cast<int>(Kokkos::floor((lz/ll + 1.0)*10.0));
+      cb = cb < 0 ? 0 : (cb > 19 ? 19 : cb);
+      b[3] = ec < 0 ? -1 : kHoffEc + ec*kHC + cb; w[3] = dm;
+    }
+  }, h);
+  L.clear(); V.clear();
+  L.push_back("dE"); V.push_back(tde_red.hist_dE);
+  L.push_back("rcut"); V.push_back(rcut);
+  DmdeLabels(L);
+  for (Real x : h) V.push_back(x);
+}
+
 void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vector<Real> &V,
                   Mesh *pm) {
   if (var == "tde_moments") {
     TDEMoments(L, V, pm);
   } else if (var == "tde_tier1") {
     TDETier1(L, V, pm);
+  } else if (var == "tde_dmde") {
+    TDEDmde(L, V, pm);
   } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "file_type = red: unknown variable '" << var << "' (tde_moments, "
-              << "tde_tier1)" << std::endl;
+              << "tde_tier1, tde_dmde)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
 }

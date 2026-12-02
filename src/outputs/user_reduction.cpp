@@ -33,9 +33,9 @@ UserReductionOutput::UserReductionOutput(ParameterInput *pin, Mesh *pm,
               << "enrolls user_red_func" << std::endl;
     std::exit(EXIT_FAILURE);
   }
-  if (!pin->DoesParameterExist(op.block_name, "data_format")) {
-    out_params.data_format = " %.17e";
-  }
+  // outputs.cpp sets data_format with GetOrAddString (default "%12.5e", prepended " "):
+  // keep a user's format, else round-trip precision
+  if (out_params.data_format == " %12.5e") out_params.data_format = " %.17e";
 }
 
 void UserReductionOutput::LoadOutputData(Mesh *pm) {

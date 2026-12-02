@@ -43,16 +43,21 @@
 
 namespace fixred {
 
-//! split x (already scaled: |x| < 2^-13) exactly into the limbs (mclose::Fix::Add)
-KOKKOS_INLINE_FUNCTION void SplitAdd(int64_t *l, const Real x) {
+using LimbView = Kokkos::View<int64_t***, DevMemSpace>;
+
+//! split x (already scaled: |x| < 2^-13) exactly into the limbs lb(m, n, 0..2)
+//! (mclose::Fix::Add). Indexed, not by pointer: the device View's default layout is
+//! LayoutLeft on GPUs, so lb(m, n, q) and lb(m, n, q+1) are not adjacent (c331 try2).
+KOKKOS_INLINE_FUNCTION void SplitAdd(const LimbView &lb, const int m, const int n,
+                                     const Real x) {
   const Real y = x*0x1p128;
   const Real q2 = Kokkos::trunc(y*0x1p-76);
   const Real r1 = y - q2*0x1p76;
   const Real q1 = Kokkos::trunc(r1*0x1p-38);
   const Real r0 = r1 - q1*0x1p38;
-  Kokkos::atomic_add(&l[2], static_cast<int64_t>(q2));
-  Kokkos::atomic_add(&l[1], static_cast<int64_t>(q1));
-  Kokkos::atomic_add(&l[0], static_cast<int64_t>(Kokkos::trunc(r0)));
+  Kokkos::atomic_add(&lb(m, n, 2), static_cast<int64_t>(q2));
+  Kokkos::atomic_add(&lb(m, n, 1), static_cast<int64_t>(q1));
+  Kokkos::atomic_add(&lb(m, n, 0), static_cast<int64_t>(Kokkos::trunc(r0)));
 }
 
 //! carry each limb's excess into the next (arithmetic shifts: exact for negative limbs)
@@ -125,7 +130,7 @@ void FixSum(MeshBlockPack *pmbp, const F &f, Real out[N], int *overflow = nullpt
     Kokkos::deep_copy(esc, h);
   }
   // pass 2: the row sums, split exactly into per-MeshBlock limbs
-  Kokkos::View<int64_t***, DevMemSpace> lb("fixred_limbs", nmb, N, 3);
+  LimbView lb("fixred_limbs", nmb, N, 3);
   Kokkos::parallel_for("fixred_sum", Kokkos::RangePolicy<>(DevExeSpace(), 0, nrow),
   KOKKOS_LAMBDA(const int r) {
     const int m = r/(nx3*nx2);
@@ -139,7 +144,7 @@ void FixSum(MeshBlockPack *pmbp, const F &f, Real out[N], int *overflow = nullpt
     }
     for (int n = 0; n < N; ++n) {
       if (a[n] != 0.0 && Kokkos::isfinite(a[n])) {
-        SplitAdd(&lb(m, n, 0), a[n]*esc(n));
+        SplitAdd(lb, m, n, a[n]*esc(n));
       }
     }
   });

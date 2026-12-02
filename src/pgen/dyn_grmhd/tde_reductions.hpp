@@ -431,14 +431,16 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
                         "M_bound_E", "M_bound_EB", "M_L", "mdot_in_r1", "mdot_in_r2",
                         "M_in_rm"};
   for (int q = 0; q < 13; ++q) { L.push_back(nm[q]); V.push_back(s[2*kT1Bins + q]); }
-  // bookkeeping already reduced over ranks elsewhere (rank-consistent scalars)
+  // bookkeeping already reduced over ranks elsewhere (rank-consistent scalars). The _seg
+  // columns are running totals of THIS run segment (not in the restart: they restart from
+  // 0, c331 D6), so a series sums each segment's last value; M_BH is restored.
   Real abs_rf = 0.0;
   if (pmbp->pdyngr != nullptr) abs_rf = pmbp->pdyngr->exc_abs_total;
-  L.push_back("exc_absorbed_rf_total"); V.push_back(abs_rf);
+  L.push_back("exc_absorbed_rf_seg"); V.push_back(abs_rf);
   if (pmbp->pcfc != nullptr) {
-    L.push_back("cfc_accreted_mass"); V.push_back(pmbp->pcfc->accreted_mass_);
+    L.push_back("cfc_accreted_mass_seg"); V.push_back(pmbp->pcfc->accreted_mass_);
     for (int a = 0; a < 3; ++a) {
-      L.push_back(std::string("cfc_accreted_mom_") + "xyz"[a]);
+      L.push_back(std::string("cfc_accreted_mom_") + "xyz"[a] + "_seg");
       V.push_back(pmbp->pcfc->accreted_mom_[a]);
     }
     L.push_back("M_BH"); V.push_back(pmbp->pcfc->puncture_mass_);

@@ -513,9 +513,18 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdfla
 void Driver::Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
   // cycle through output Types and load data / write files
   //  This design allows for asynchronous outputs to implemented in the future.
+  //  The final write is off-schedule (it happens at tlim, nlim or the -t wall limit), so
+  //  for every non-restart output last_time is restored afterwards: otherwise each
+  //  write's last_time += dt is saved in the restart and the end-of-leg dump takes the
+  //  next scheduled slot, moving dt-cadence outputs of restarted runs to leg-end times.
   for (auto &out : pout->pout_list) {
+    const Real last = out->out_params.last_time;
     out->LoadOutputData(pmesh);
     out->WriteOutputFile(pmesh, pin);
+    if (out->out_params.file_type != "rst" && last >= 0.0) {
+      out->out_params.last_time = last;
+      pin->SetReal(out->out_params.block_name, "last_time", last);
+    }
   }
 
   // call any problem specific functions to do work after main loop

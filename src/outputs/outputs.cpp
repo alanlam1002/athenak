@@ -228,6 +228,9 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
         pnode = new HistoryOutput(pin,pm,opar);
         pout_list.insert(pout_list.begin(),pnode);
         num_hst++;
+      } else if (opar.file_type.compare("red") == 0) {
+        pnode = new UserReductionOutput(pin,pm,opar);
+        pout_list.insert(pout_list.begin(),pnode);
       } else if (opar.file_type.compare("log") == 0) {
         pnode = new EventLogOutput(pin,pm,opar);
         pout_list.insert(pout_list.begin(),pnode);

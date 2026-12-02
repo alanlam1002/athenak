@@ -110,6 +110,7 @@ void TDERefineDebris(MeshBlockPack *pmbp);
 void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin);
 void TDEDebrisStageResidence(ParameterInput *pin, bool restart);
 #include "tde_debris_refine.hpp"
+#include "tde_reductions.hpp"
 
 namespace {
 struct TOVParams {
@@ -988,6 +989,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
 
   user_hist_func = &TOVHistory;
+  // R-297/R-298: <outputN> file_type = red, variable = tde_moments | tde_tier1
+  TDEReductionInit(pin);
+  user_red_func = &TDEReduction;
   // R-255 item 6: the first-return history columns (read without GetOrAdd: absent = off)
   for (int q = 0; q < 2; ++q) {
     const std::string k = "hist_flux_r" + std::to_string(q + 1);

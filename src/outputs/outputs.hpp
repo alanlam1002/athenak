@@ -439,6 +439,21 @@ class SphericalSurfaceOutput : public BaseTypeOutput {
   SphericalSurface *psurf;
 };
 //----------------------------------------------------------------------------------------
+//! \class UserReductionOutput
+//  \brief file_type = red: one text row per output of the pgen's reduction `variable`
+//  (ProblemGenerator::user_red_func), written by rank 0 to basename.<id>.red
+
+class UserReductionOutput : public BaseTypeOutput {
+ public:
+  UserReductionOutput(ParameterInput *pin, Mesh *pm, OutputParameters oparams);
+  bool header_written = false;
+  std::vector<std::string> labels;
+  std::vector<Real> values;
+  void LoadOutputData(Mesh *pm) override;
+  void WriteOutputFile(Mesh *pm, ParameterInput *pin) override;
+};
+
+//----------------------------------------------------------------------------------------
 //! \class EventLogOutput
 //  \brief derived BaseTypeOutput class for event counter data
 

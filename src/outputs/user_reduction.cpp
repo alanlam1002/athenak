@@ -51,7 +51,17 @@ void UserReductionOutput::LoadOutputData(Mesh *pm) {
 }
 
 void UserReductionOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
-  if (global_variable::my_rank != 0) return;
+  if (global_variable::my_rank == 0) WriteRow(pm);
+  // every rank: the cadence counter (as history.cpp), saved in the restart's parameter copy
+  if (out_params.last_time < 0.0) {
+    out_params.last_time = pm->time;
+  } else {
+    out_params.last_time += out_params.dt;
+  }
+  pin->SetReal(out_params.block_name, "last_time", out_params.last_time);
+}
+
+void UserReductionOutput::WriteRow(Mesh *pm) {
   std::string fname = out_params.file_basename + "." + out_params.file_id + ".red";
   FILE *pf = std::fopen(fname.c_str(), "a");
   if (pf == nullptr) {

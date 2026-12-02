@@ -451,6 +451,7 @@ class UserReductionOutput : public BaseTypeOutput {
   std::vector<Real> values;
   void LoadOutputData(Mesh *pm) override;
   void WriteOutputFile(Mesh *pm, ParameterInput *pin) override;
+  void WriteRow(Mesh *pm);   // rank 0
 };
 
 //----------------------------------------------------------------------------------------

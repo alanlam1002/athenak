@@ -105,6 +105,11 @@ class DynGRMHD {
   // the old, maximally conservative max_dv=1 behavior.
   virtual TaskStatus NewTimeStep(Driver *pdrive, int stage) = 0;
 
+  // Diagnostics only (GRASS web-transport reduction, magweb R-103): fills out(m,0,k,j,i)
+  // = c_s^2 and out(m,1,k,j,i) = specific enthalpy h from the primitive-solver EOS at
+  // the interior cells of w0. Reads state, writes only out.
+  virtual void DiagSoundSpeedEnthalpy(DvceArray5D<Real> &out) = 0;
+
   // DynGRMHD policies
   DynGRMHD_RSolver rsolver_method;
   DynGRMHD_RSolver fofc_method;
@@ -164,6 +169,8 @@ class DynGRMHDPS : public DynGRMHD {
 
   // dyn_grmhd_newdt.cpp
   virtual TaskStatus NewTimeStep(Driver *pdrive, int stage);
+
+  virtual void DiagSoundSpeedEnthalpy(DvceArray5D<Real> &out);
 
   template<int NGHOST>
   void AddCoordTermsEOS(const DvceArray5D<Real> &w0, const DvceArray5D<Real> &bcc0,

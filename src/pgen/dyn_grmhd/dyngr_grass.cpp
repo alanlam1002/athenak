@@ -1916,6 +1916,9 @@ struct GrassDiagConfig {
   std::string basename;
   bool header_done = false;
   Real hel_box = 10.0;   // half-width [M] of the cube for the boxed helicity/energy
+  bool transport = false;   // R-103 transport reduction (GrassTransportDiag)
+  Real tr_map_dt = 0.0, tr_next_map = -1.0;
+  int tr_map_count = 0;
 };
 GrassDiagConfig grass_diag;
 }  // namespace
@@ -2092,6 +2095,334 @@ void GrassHelicityDiag(Mesh *pm, Real *out) {
   out[7] = maxs[2]/bm; out[8] = maxs[3]/bm; out[9] = maxs[4]/bm;
 }
 
+//----------------------------------------------------------------------------------------
+//! \fn void GrassTransportDiag
+//! \brief Angular-momentum transport coefficients on the fly (magweb R-103; definitions of
+//  Bandyopadhyay, Hammond & Radice 2026, arXiv:2607.24457, Eqs. 8, 12-14, 22-25). On only
+//  with <problem> web_transport = true; reads state, writes only its own outputs.
+//  Same (varpi, z) bins of dx_finest and the same 2/4/6 km one-cell shells as
+//  GrassWebDiagnostics. Components as webdiag's torque columns: contravariant along
+//  d_varpi (b^varpi, v^varpi, Sigma^varpi_phi), covariant along d_phi (b_phi, v_phi,
+//  which carry a factor varpi); stresses and strain are mixed ^varpi_phi components.
+//  Per cell: v^i = u~^i/W (Eulerian), u^i/W = v^i - beta^i/alpha (vt^varpi below),
+//  b^i = (B^i + alpha b^0 u^i)/W, b_i likewise, alpha b^0 = B_i u~^i, b^2 = (B^2 +
+//  (alpha b^0)^2)/W^2, D = rho h W^2 (so D vt^varpi v_phi = rho h u^varpi u_phi),
+//  Omega = u^phi/u^t, Sigma_ij = (D_i v_j + D_j v_i)/2 - gamma_ij D_k v^k/3 with D_i v_j =
+//  d_i v_j - Gamma^l_ij v_l (centred differences of v_j and gamma_ij), c_s^2 and h from
+//  the dyngr EOS (DynGRMHD::DiagSoundSpeedEnthalpy).
+//  Bin sums (weights dV = sqrt(gamma) d^3x unless noted): see kT list below.
+//  Per bin (host): M = -<b^varpi b_phi>, M0 = -<b^varpi><b_phi>, A = <D vt><D v_phi>/<D>,
+//  Rt = <D vt v_phi> - A (fluid Reynolds, Favre fluctuation), sig = -2 <rho h><W^2>
+//  <Sigma^varpi_phi>. out (appended webdiag columns, rank 0):
+//   0-7  window (bin <rho0> in [rho_lo, rho_hi]) sums of dV*{M, M0, Rt, A, sig, P, b^2/2}
+//        and the window volume V; 8 f+ (volume fraction of window bins with
+//        (M+Rt)/sig > 0); 9 volume-weighted Pearson r of (M+Rt) and sig over window bins;
+//   10-12 shell fluid flux F = int alpha sqrt(gamma) rho h u^varpi u_phi varpi dphi dz;
+//   13-15 its mean-flow part (per shell z-bin of width dx_finest, weight alpha sqrt(gamma)
+//        D, as A); 16-18 its fluctuation part (F - A); 19-21 EM advective + Poynting part
+//        = (webdiag Reynolds integrand) - (fluid integrand), so that tqM + tqR =
+//        tqM + F + EM per shell.
+namespace {
+template <class GD, class W0>
+KOKKOS_INLINE_FUNCTION void GrassVLow(const GD &g_dd, const W0 &w0, int m, int k, int j,
+                                      int i, Real vd[3]) {
+  Real g0 = g_dd(m,0,0,k,j,i), g1 = g_dd(m,0,1,k,j,i), g2 = g_dd(m,0,2,k,j,i);
+  Real g3 = g_dd(m,1,1,k,j,i), g4 = g_dd(m,1,2,k,j,i), g5 = g_dd(m,2,2,k,j,i);
+  Real ux = w0(m,IVX,k,j,i), uy = w0(m,IVY,k,j,i), uz = w0(m,IVZ,k,j,i);
+  Real uxd = g0*ux + g1*uy + g2*uz, uyd = g1*ux + g3*uy + g4*uz, uzd = g2*ux + g4*uy + g5*uz;
+  Real wl = sqrt(1.0 + uxd*ux + uyd*uy + uzd*uz);
+  vd[0] = uxd/wl; vd[1] = uyd/wl; vd[2] = uzd/wl;
+}
+}  // namespace
+
+void GrassTransportDiag(Mesh *pm, Real *out) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nmb = pmbp->nmb_thispack;
+  auto &w0 = pmbp->pmhd->w0;
+  auto &u0 = pmbp->pmhd->u0;
+  auto &bcc0 = pmbp->pmhd->bcc0;
+  auto &adm = pmbp->padm->adm;
+  auto &size = pmbp->pmb->mb_size;
+  const Real db = grass_diag.db;
+  const int nw = static_cast<int>(std::ceil(grass_diag.rmax/db));
+  const int nz = 2*nw;
+  const Real zmin = -nw*db;
+  grass::GrassUnits units;
+  const Real km = units.LengthCgsToCode(1.0e5);
+  const Real rho_cgs = 1.0/units.MassDensityCgsToCode(1.0);
+  const Real dxf = db;
+  const Real wc0 = 2.0*km, wc1 = 4.0*km, wc2 = 6.0*km;
+
+  DvceArray5D<Real> csh("grass_tr_csh", nmb, 2, indcs.nx3 + 2*indcs.ng,
+                        indcs.nx2 + 2*indcs.ng, indcs.nx1 + 2*indcs.ng);
+  pmbp->pdyngr->DiagSoundSpeedEnthalpy(csh);
+
+  // per bin: 0 dV, 1 b^varpi, 2 b_phi, 3 b^varpi b_phi, 4 D, 5 D vt, 6 D v_phi,
+  // 7 D vt v_phi, 8 Sigma^varpi_phi, 9 P, 10 b^2, 11 rho W (mass weight, no dV factor
+  // difference: dm = rho W dV), 12 rho W Omega, 13 rho W c_s^2, 14 rho h, 15 W^2,
+  // 16 |b^varpi|, 17 rho0  (each times dV)
+  constexpr int kT = 18;
+  DvceArray3D<Real> bins("grass_tr_bins", nw, nz, kT);
+  // cell sums: 0-2 fluid flux F per cylinder, 3-5 EM part per cylinder
+  DvceArray1D<Real> sums("grass_tr_sums", 6);
+  const Real zs0 = pm->mesh_size.x3min;
+  const int nzs = static_cast<int>(std::ceil((pm->mesh_size.x3max - zs0)/dxf));
+  // shell z-bins: 0 Dw, 1 Dw vt, 2 Dw v_phi, 3 Dw vt v_phi (Dw = fac alpha sqrt(gamma) D)
+  DvceArray3D<Real> shell("grass_tr_shell", 3, nzs, 4);
+  par_for("grass_tr", DevExeSpace(), 0, nmb-1, ks, ks+nx3-1, js, js+nx2-1, is, is+nx1-1,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    Real dx1 = size.d_view(m).dx1, dx2 = size.d_view(m).dx2, dx3 = size.d_view(m).dx3;
+    Real vol = dx1*dx2*dx3;
+    Real x = CellCenterX(i-is, nx1, size.d_view(m).x1min, size.d_view(m).x1max);
+    Real y = CellCenterX(j-js, nx2, size.d_view(m).x2min, size.d_view(m).x2max);
+    Real z = CellCenterX(k-ks, nx3, size.d_view(m).x3min, size.d_view(m).x3max);
+    Real w = sqrt(x*x + y*y);
+    if (w <= 0.0) { return; }
+    int iw = static_cast<int>(w/db);
+    int iz = static_cast<int>(Kokkos::floor((z - zmin)/db));
+    bool in_bins = (iw < nw && iz >= 0 && iz < nz);
+    int cyl = -1;
+    if (fabs(w - wc0) < 0.5*dxf) { cyl = 0; }
+    if (fabs(w - wc1) < 0.5*dxf) { cyl = 1; }
+    if (fabs(w - wc2) < 0.5*dxf) { cyl = 2; }
+    if (!in_bins && cyl < 0) { return; }
+
+    Real g[3][3];
+    g[0][0] = adm.g_dd(m,0,0,k,j,i); g[0][1] = adm.g_dd(m,0,1,k,j,i);
+    g[0][2] = adm.g_dd(m,0,2,k,j,i); g[1][1] = adm.g_dd(m,1,1,k,j,i);
+    g[1][2] = adm.g_dd(m,1,2,k,j,i); g[2][2] = adm.g_dd(m,2,2,k,j,i);
+    g[1][0] = g[0][1]; g[2][0] = g[0][2]; g[2][1] = g[1][2];
+    Real detg = adm::SpatialDet(g[0][0], g[0][1], g[0][2], g[1][1], g[1][2], g[2][2]);
+    Real sd = sqrt(fmax(detg, 1.0e-300));
+    Real gu[3][3];
+    adm::SpatialInv(1.0/detg, g[0][0], g[0][1], g[0][2], g[1][1], g[1][2], g[2][2],
+                    &gu[0][0], &gu[0][1], &gu[0][2], &gu[1][1], &gu[1][2], &gu[2][2]);
+    gu[1][0] = gu[0][1]; gu[2][0] = gu[0][2]; gu[2][1] = gu[1][2];
+    Real dV = sd*vol;
+    Real a = adm.alpha(m,k,j,i);
+    Real be[3] = {adm.beta_u(m,0,k,j,i), adm.beta_u(m,1,k,j,i), adm.beta_u(m,2,k,j,i)};
+    Real ut[3] = {w0(m,IVX,k,j,i), w0(m,IVY,k,j,i), w0(m,IVZ,k,j,i)};
+    Real utd[3];
+    for (int p = 0; p < 3; ++p) { utd[p] = g[p][0]*ut[0] + g[p][1]*ut[1] + g[p][2]*ut[2]; }
+    Real wl = sqrt(1.0 + utd[0]*ut[0] + utd[1]*ut[1] + utd[2]*ut[2]);
+    Real vu[3], vd[3], vt[3];
+    for (int p = 0; p < 3; ++p) {
+      vu[p] = ut[p]/wl; vd[p] = utd[p]/wl; vt[p] = vu[p] - be[p]/a;
+    }
+    Real vt_var = (x*vt[0] + y*vt[1])/w;             // u^varpi/W
+    Real v_phi = x*vd[1] - y*vd[0];                   // v_phi
+    Real om = (x*a*vt[1] - y*a*vt[0])/(w*w);          // u^phi/u^t
+    // magnetic
+    Real B[3] = {bcc0(m,IBX,k,j,i)/sd, bcc0(m,IBY,k,j,i)/sd, bcc0(m,IBZ,k,j,i)/sd};
+    Real Bd[3];
+    for (int p = 0; p < 3; ++p) { Bd[p] = g[p][0]*B[0] + g[p][1]*B[1] + g[p][2]*B[2]; }
+    Real ab0 = Bd[0]*ut[0] + Bd[1]*ut[1] + Bd[2]*ut[2];   // alpha b^0
+    Real Bsq = Bd[0]*B[0] + Bd[1]*B[1] + Bd[2]*B[2];
+    Real bsq = (Bsq + ab0*ab0)/(wl*wl);
+    // u^i = W vt^i (spatial 4-velocity), u_i = u~_i
+    Real bvx = (B[0] + ab0*wl*vt[0])/wl, bvy = (B[1] + ab0*wl*vt[1])/wl;
+    Real b_var = (x*bvx + y*bvy)/w;
+    Real b_phi = (x*(Bd[1] + ab0*utd[1]) - y*(Bd[0] + ab0*utd[0]))/wl;
+    Real rho = w0(m,IDN,k,j,i), prs = w0(m,IPR,k,j,i);
+    Real rhoh = rho*csh(m,1,k,j,i);
+    Real Dd = rhoh*wl*wl;
+
+    if (cyl >= 0) {
+      Real fac = vol/dxf;
+      Real s_phi = x*u0(m,IM2,k,j,i) - y*u0(m,IM1,k,j,i);
+      Real rcell = fac*s_phi*a*vt_var;                 // webdiag's Reynolds integrand
+      Real fcell = fac*a*sd*Dd*vt_var*v_phi;           // fluid part
+      Kokkos::atomic_add(&sums(cyl), fcell);
+      Kokkos::atomic_add(&sums(3 + cyl), rcell - fcell);
+      int izs = static_cast<int>(Kokkos::floor((z - zs0)/dxf));
+      if (izs >= 0 && izs < nzs) {
+        Real dw = fac*a*sd*Dd;
+        Kokkos::atomic_add(&shell(cyl,izs,0), dw);
+        Kokkos::atomic_add(&shell(cyl,izs,1), dw*vt_var);
+        Kokkos::atomic_add(&shell(cyl,izs,2), dw*v_phi);
+        Kokkos::atomic_add(&shell(cyl,izs,3), dw*vt_var*v_phi);
+      }
+    }
+    if (!in_bins) { return; }
+
+    // trace-free strain Sigma_ij of the Eulerian velocity
+    Real dvd[3][3];   // dvd[c][p] = d_c v_p
+    Real dg[3][3][3]; // dg[c][p][q] = d_c g_pq
+    {
+      Real vp[3], vmn[3];
+      Real idx[3] = {0.5/dx1, 0.5/dx2, 0.5/dx3};
+      for (int c = 0; c < 3; ++c) {
+        int di = (c == 0), dj = (c == 1), dk = (c == 2);
+        GrassVLow(adm.g_dd, w0, m, k+dk, j+dj, i+di, vp);
+        GrassVLow(adm.g_dd, w0, m, k-dk, j-dj, i-di, vmn);
+        for (int p = 0; p < 3; ++p) { dvd[c][p] = (vp[p] - vmn[p])*idx[c]; }
+        for (int p = 0; p < 3; ++p) {
+          for (int q = 0; q < 3; ++q) {
+            dg[c][p][q] = (adm.g_dd(m,p,q,k+dk,j+dj,i+di) -
+                           adm.g_dd(m,p,q,k-dk,j-dj,i-di))*idx[c];
+          }
+        }
+      }
+    }
+    Real Dv[3][3];    // D_p v_q
+    for (int p = 0; p < 3; ++p) {
+      for (int q = 0; q < 3; ++q) {
+        Real gam = 0.0;   // Gamma^l_pq v_l = Gamma_lpq v^l
+        for (int l = 0; l < 3; ++l) {
+          gam += 0.5*vu[l]*(dg[p][l][q] + dg[q][l][p] - dg[l][p][q]);
+        }
+        Dv[p][q] = dvd[p][q] - gam;
+      }
+    }
+    Real th = 0.0;
+    for (int p = 0; p < 3; ++p) {
+      for (int q = 0; q < 3; ++q) { th += gu[p][q]*Dv[p][q]; }
+    }
+    Real Sg[3][3];
+    for (int p = 0; p < 3; ++p) {
+      for (int q = 0; q < 3; ++q) {
+        Sg[p][q] = 0.5*(Dv[p][q] + Dv[q][p]) - th*g[p][q]/3.0;
+      }
+    }
+    // Sigma^varpi_phi = e_p gu^pr Sigma_rq phi^q, e = (x, y, 0)/varpi, phi = (-y, x, 0)
+    Real ev[3] = {x/w, y/w, 0.0}, ph[3] = {-y, x, 0.0};
+    Real s_vp = 0.0;
+    for (int p = 0; p < 3; ++p) {
+      for (int r = 0; r < 3; ++r) {
+        Real gs = 0.0;
+        for (int q = 0; q < 3; ++q) { gs += Sg[r][q]*ph[q]; }
+        s_vp += ev[p]*gu[p][r]*gs;
+      }
+    }
+    Real dm = rho*wl*dV;
+    Kokkos::atomic_add(&bins(iw,iz,0), dV);
+    Kokkos::atomic_add(&bins(iw,iz,1), b_var*dV);
+    Kokkos::atomic_add(&bins(iw,iz,2), b_phi*dV);
+    Kokkos::atomic_add(&bins(iw,iz,3), b_var*b_phi*dV);
+    Kokkos::atomic_add(&bins(iw,iz,4), Dd*dV);
+    Kokkos::atomic_add(&bins(iw,iz,5), Dd*vt_var*dV);
+    Kokkos::atomic_add(&bins(iw,iz,6), Dd*v_phi*dV);
+    Kokkos::atomic_add(&bins(iw,iz,7), Dd*vt_var*v_phi*dV);
+    Kokkos::atomic_add(&bins(iw,iz,8), s_vp*dV);
+    Kokkos::atomic_add(&bins(iw,iz,9), prs*dV);
+    Kokkos::atomic_add(&bins(iw,iz,10), bsq*dV);
+    Kokkos::atomic_add(&bins(iw,iz,11), dm);
+    Kokkos::atomic_add(&bins(iw,iz,12), dm*om);
+    Kokkos::atomic_add(&bins(iw,iz,13), dm*csh(m,0,k,j,i));
+    Kokkos::atomic_add(&bins(iw,iz,14), rhoh*dV);
+    Kokkos::atomic_add(&bins(iw,iz,15), wl*wl*dV);
+    Kokkos::atomic_add(&bins(iw,iz,16), fabs(b_var)*dV);
+    Kokkos::atomic_add(&bins(iw,iz,17), rho*dV);
+  });
+
+  auto bins_h = Kokkos::create_mirror_view(bins);
+  Kokkos::deep_copy(bins_h, bins);
+  auto sums_h = Kokkos::create_mirror_view(sums);
+  Kokkos::deep_copy(sums_h, sums);
+  auto shell_h = Kokkos::create_mirror_view(shell);
+  Kokkos::deep_copy(shell_h, shell);
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, bins_h.data(), static_cast<int>(bins_h.size()),
+                MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, sums_h.data(), 6, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, shell_h.data(), static_cast<int>(shell_h.size()),
+                MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  if (global_variable::my_rank != 0) { return; }
+
+  for (int q = 0; q < 22; ++q) { out[q] = 0.0; }
+  auto mv = [&](int iw, int iz, int q) { return bins_h(iw,iz,q)/bins_h(iw,iz,0); };
+  struct BinD { Real M, M0, Rt, A, sig; };
+  auto derive = [&](int iw, int iz) {
+    BinD r;
+    r.M = -mv(iw,iz,3);
+    r.M0 = -mv(iw,iz,1)*mv(iw,iz,2);
+    Real d = mv(iw,iz,4);
+    r.A = (d > 0.0) ? mv(iw,iz,5)*mv(iw,iz,6)/d : 0.0;
+    r.Rt = mv(iw,iz,7) - r.A;
+    r.sig = -2.0*mv(iw,iz,14)*mv(iw,iz,15)*mv(iw,iz,8);
+    return r;
+  };
+  const Real rho_lo = grass_diag.rho_lo, rho_hi = grass_diag.rho_hi;
+  Real sv = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0, spos = 0.0;
+  for (int iw = 0; iw < nw; ++iw) {
+    for (int iz = 0; iz < nz; ++iz) {
+      Real dv = bins_h(iw,iz,0);
+      if (dv <= 0.0) { continue; }
+      Real rho = mv(iw,iz,17);
+      if (rho < rho_lo || rho > rho_hi) { continue; }
+      BinD r = derive(iw, iz);
+      out[0] += r.M*dv; out[1] += r.M0*dv; out[2] += r.Rt*dv; out[3] += r.A*dv;
+      out[4] += r.sig*dv; out[5] += mv(iw,iz,9)*dv; out[6] += 0.5*mv(iw,iz,10)*dv;
+      out[7] += dv;
+      Real xs = r.M + r.Rt, ys = r.sig;
+      if (ys != 0.0 && xs/ys > 0.0) { spos += dv; }
+      sv += dv; sx += dv*xs; sy += dv*ys; sxx += dv*xs*xs; syy += dv*ys*ys; sxy += dv*xs*ys;
+    }
+  }
+  if (sv > 0.0) {
+    out[8] = spos/sv;
+    Real cxx = sxx/sv - (sx/sv)*(sx/sv), cyy = syy/sv - (sy/sv)*(sy/sv);
+    Real cxy = sxy/sv - (sx/sv)*(sy/sv);
+    out[9] = (cxx > 0.0 && cyy > 0.0) ? cxy/std::sqrt(cxx*cyy) : 0.0;
+  }
+  for (int c = 0; c < 3; ++c) {
+    Real amean = 0.0;
+    for (int iz = 0; iz < nzs; ++iz) {
+      if (shell_h(c,iz,0) > 0.0) { amean += shell_h(c,iz,1)*shell_h(c,iz,2)/shell_h(c,iz,0); }
+    }
+    out[10 + c] = sums_h(c);
+    out[13 + c] = amean;
+    out[16 + c] = sums_h(c) - amean;
+    out[19 + c] = sums_h(3 + c);
+  }
+
+  // ---- ring-bin map every web_transport_map_dt ----
+  if (grass_diag.tr_map_dt > 0.0) {
+    if (grass_diag.tr_next_map < 0.0) {
+      grass_diag.tr_next_map =
+          std::ceil(pm->time/grass_diag.tr_map_dt - 1.0e-9)*grass_diag.tr_map_dt;
+      grass_diag.tr_map_count =
+          static_cast<int>(std::lround(grass_diag.tr_next_map/grass_diag.tr_map_dt));
+    }
+    if (pm->time >= grass_diag.tr_next_map - 1.0e-9) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), ".trmap.%05d.txt", grass_diag.tr_map_count);
+      FILE *fm = std::fopen((grass_diag.basename + buf).c_str(), "w");
+      if (fm != nullptr) {
+        std::fprintf(fm, "# t = %.10e; R-103 transport ring bins (%.6g M), code units; "
+                     "<> = sqrt(gamma)-volume means, ^rho = rho W-mass means; mixed "
+                     "^varpi_phi components (b_phi, v_phi carry varpi)\n# 1:varpi 2:z "
+                     "3:dV 4:rho0 5:Omega^rho 6:cs2^rho 7:rhoh 8:P 9:bsq 10:W2 11:b^varpi "
+                     "12:b_phi 13:b^varpi_b_phi 14:D 15:D_vt 16:D_vphi 17:D_vt_vphi "
+                     "18:Sigma^varpi_phi 19:abs_b^varpi 20:M 21:M0 22:Rt 23:A 24:sig "
+                     "(D = rho h W^2, vt = u^varpi/W)\n", pm->time, db);
+        for (int iw = 0; iw < nw; ++iw) {
+          for (int iz = 0; iz < nz; ++iz) {
+            if (bins_h(iw,iz,0) <= 0.0 || mv(iw,iz,17)*rho_cgs < 1.0e10) { continue; }
+            Real mm = bins_h(iw,iz,11);
+            BinD r = derive(iw, iz);
+            std::fprintf(fm, "%.5e %.5e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e "
+                         "%.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.6e\n",
+                         (iw + 0.5)*db, zmin + (iz + 0.5)*db, bins_h(iw,iz,0), mv(iw,iz,17),
+                         (mm > 0.0) ? bins_h(iw,iz,12)/mm : 0.0,
+                         (mm > 0.0) ? bins_h(iw,iz,13)/mm : 0.0, mv(iw,iz,14), mv(iw,iz,9),
+                         mv(iw,iz,10), mv(iw,iz,15), mv(iw,iz,1), mv(iw,iz,2), mv(iw,iz,3),
+                         mv(iw,iz,4), mv(iw,iz,5), mv(iw,iz,6), mv(iw,iz,7), mv(iw,iz,8),
+                         mv(iw,iz,16), r.M, r.M0, r.Rt, r.A, r.sig);
+          }
+        }
+        std::fclose(fm);
+      }
+      grass_diag.tr_map_count += 1;
+      grass_diag.tr_next_map += grass_diag.tr_map_dt;
+    }
+  }
+}
+
 void GrassWebDiagnostics(Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   auto &indcs = pm->mb_indcs;
@@ -2248,6 +2579,11 @@ void GrassWebDiagnostics(Mesh *pm) {
   Real hel[10];
   for (int q = 0; q < 10; ++q) { hel[q] = std::numeric_limits<Real>::quiet_NaN(); }
   if (hel_on && pmbp->pmhd->avec_valid) { GrassHelicityDiag(pm, hel); }
+  // R-103 transport block (columns 39-60, after the helicity block, which is then always
+  // written -- NaN without evolve_avec -- so the transport columns keep their numbers)
+  const bool tr_on = grass_diag.transport;
+  Real trc[22];
+  if (tr_on) { GrassTransportDiag(pm, trc); }
   if (global_variable::my_rank != 0) { return; }
 
   // ---- host post-processing of the bins (rank 0) ----
@@ -2353,10 +2689,15 @@ void GrassWebDiagnostics(Mesh *pm) {
                    "5:E_out 6:Bbar_varpi_rms 7:bbar_phi_rms 8:alpha 9:Bbar_R_rms 10:alpha_R "
                    "11:W1_2d 12:W2_2d 13:W3_2d 14:W3_eq 15:mono_2d 16:tqM_2km 17:tqM_4km "
                    "18:tqM_6km 19:tqR_2km 20:tqR_4km 21:tqR_6km 22:C1 23:C2 24:rho_c 25:Mb "
-                   "26:tqM0_2km 27:tqM0_4km 28:tqM0_6km (m=0 Maxwell)%s\n",
-                   rho_lo, rho_hi, hel_on ? " 29:H 30:H_box 31:C_cur 32:dHdt_emf "
+                   "26:tqM0_2km 27:tqM0_4km 28:tqM0_6km (m=0 Maxwell)%s%s\n",
+                   rho_lo, rho_hi, (hel_on || tr_on) ? " 29:H 30:H_box 31:C_cur 32:dHdt_emf "
                    "33:dHdt_ideal 34:Amax 35:E_mag_box 36:curlA_err_all 37:curlA_err_mb "
-                   "38:curlA_err_cf (helicity, R-051; box half-width hel_box_half)" : "");
+                   "38:curlA_err_cf (helicity, R-051; box half-width hel_box_half)" : "",
+                   tr_on ? " 39:M_win 40:M0_win 41:Rt_win 42:A_win 43:sig_win 44:P_win "
+                   "45:bsqh_win 46:V_win (window sums of dV*q; mixed ^varpi_phi) 47:fplus "
+                   "48:r_pearson 49:F_2km 50:F_4km 51:F_6km 52:Fmean_2km 53:Fmean_4km "
+                   "54:Fmean_6km 55:Ffluc_2km 56:Ffluc_4km 57:Ffluc_6km 58:EM_2km 59:EM_4km "
+                   "60:EM_6km (transport, R-103; tqM+tqR = tqM+F+EM)" : "");
       grass_diag.header_done = true;
     }
     std::fprintf(fp, "%.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e "
@@ -2367,8 +2708,11 @@ void GrassWebDiagnostics(Mesh *pm) {
                  (mono_all > 0.0) ? mono_bad/mono_all : 0.0, sums_h(2), sums_h(3), sums_h(4),
                  sums_h(5), sums_h(6), sums_h(7), c1, c2, rho_c, sums_h(15), tq_m0[0],
                  tq_m0[1], tq_m0[2]);
-    if (hel_on) {
+    if (hel_on || tr_on) {
       for (int q = 0; q < 10; ++q) { std::fprintf(fp, " %.10e", hel[q]); }
+    }
+    if (tr_on) {
+      for (int q = 0; q < 22; ++q) { std::fprintf(fp, " %.10e", trc[q]); }
     }
     std::fprintf(fp, "\n");
     std::fclose(fp);
@@ -2436,6 +2780,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     grass_diag.map_dt = pin->GetOrAddReal("problem", "web_map_dt", 0.0);
     grass_diag.basename = pin->GetString("job", "basename");
     grass_diag.hel_box = pin->GetOrAddReal("problem", "hel_box_half", 10.0);
+    grass_diag.transport = pin->GetOrAddBoolean("problem", "web_transport", false);
+    if (grass_diag.transport) {
+      grass::GrassUnits u;
+      grass_diag.tr_map_dt = pin->GetOrAddReal("problem", "web_transport_map_dt",
+                                               1.0/u.RateCgsToCode(1.0/2.0e-4));  // 0.2 ms
+    }
   }
 
   // No restart-path special-casing: this pgen only ever sets initial data once --

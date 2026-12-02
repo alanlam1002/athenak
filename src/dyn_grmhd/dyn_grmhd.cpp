@@ -331,6 +331,36 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConvertInternalEnergyToPressure(int is,
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn void DynGRMHDPS::DiagSoundSpeedEnthalpy(DvceArray5D<Real> &out)
+//  \brief Diagnostics only: out(m,0) = c_s^2, out(m,1) = specific enthalpy h at the
+//  interior cells, from w0 with T from (n, P, Y) as in AddTauSourceKCFC.
+template<class EOSPolicy, class ErrorPolicy>
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::DiagSoundSpeedEnthalpy(DvceArray5D<Real> &out) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  int ks = indcs.ks, ke = indcs.ke;
+  int nmb = pmy_pack->nmb_thispack;
+  auto &prim = pmy_pack->pmhd->w0;
+  auto &eos_ = eos.ps.GetEOS();
+  int nhyd = pmy_pack->pmhd->nmhd;
+  int nscal = pmy_pack->pmhd->nscalars;
+  const Real mb = eos_.GetBaryonMass();
+  par_for("diag_cs2_h", DevExeSpace(), 0, nmb-1, ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    Real prim_pt[NPRIM] = {0.0};
+    prim_pt[PRH] = prim(m, IDN, k, j, i)/mb;
+    for (int s = 0; s < nscal; s++) {
+      prim_pt[PYF + s] = prim(m, nhyd + s, k, j, i);
+    }
+    prim_pt[PPR] = prim(m, IPR, k, j, i);
+    prim_pt[PTM] = eos_.GetTemperatureFromP(prim_pt[PRH], prim_pt[PPR], &prim_pt[PYF]);
+    Real cs = eos_.GetSoundSpeed(prim_pt[PRH], prim_pt[PTM], &prim_pt[PYF]);
+    out(m, 0, k, j, i) = cs*cs;
+    out(m, 1, k, j, i) = eos_.GetEnthalpy(prim_pt[PRH], prim_pt[PTM], &prim_pt[PYF]);
+  });
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn  TaskStatus DynGRMHD::ADMMatterSource_(Driver *pdrive, int stage) {
 //  \brief
 template<class EOSPolicy, class ErrorPolicy>

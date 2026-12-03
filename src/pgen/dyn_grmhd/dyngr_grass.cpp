@@ -67,6 +67,7 @@
 #include "grass/grass_reader.hpp"
 #include "grass/grass_magnetic_web.hpp"
 #include "utils/tov/tov_tabulated.hpp"
+#include "utils/finite_diff.hpp"
 
 // b0/bcc0 hold the DENSITIZED field Btilde^i = sqrt(gamma)*B^i: PrimToCons and
 // ConsToPrim divide bcc0 by sqrt(gamma) (eos/primitive_solver_hyd.hpp), and the CT
@@ -1919,6 +1920,8 @@ struct GrassDiagConfig {
   bool transport = false;   // R-103 transport reduction (GrassTransportDiag)
   Real tr_map_dt = 0.0, tr_next_map = -1.0;
   int tr_map_count = 0;
+  bool ham = false;          // Hamiltonian-constraint norms (GrassHamiltonianDiag)
+  Real ham_rho_min = 0.0;    // "star" region: rho0 >= this (code units)
 };
 GrassDiagConfig grass_diag;
 }  // namespace
@@ -2423,6 +2426,143 @@ void GrassTransportDiag(Mesh *pm, Real *out) {
   }
 }
 
+//----------------------------------------------------------------------------------------
+//! \fn void GrassHamiltonianDiag
+//! \brief CFC Hamiltonian-constraint residual with two choices of the traceless extrinsic
+//  curvature (magweb user request 2026-12-03; <problem> web_hamiltonian = true). With
+//  gamma_ij = psi^4 delta_ij and K = 0 the constraint is
+//    H = Delta_flat psi + 2 pi Utilde psi^-1 + (1/8) Ahat^2 psi^-7 = 0,
+//  Utilde = psi^6 E = tau + D (densitized conserved, exactly as CFC builds it from u0),
+//  Ahat_ij = psi^2 K_ij (flat indices), Ahat^2 = sum_ab Ahat_ab^2. Two Ahat's:
+//    X  : the CFC solver's Adual^ij = (LX)^ij, read as psi^2 adm.vK_dd (vK_dd = psi^-2 Adual,
+//         cfc_reconstruct.cpp; the K that tau_source_K = xcfc puts in the tau source).
+//         adm is in the restart file, cfc->a_dd is not, so this also holds right after a
+//         restart, before the first solve;
+//    Lb : psi^2 (L_beta gamma)^TF_ij / (2 alpha), built exactly as AddTauSourceKCFC
+//         (Dx<NGHOST> on adm.beta_u and adm.g_dd, trace-free w.r.t. gamma) =
+//         psi^6 (L beta)^ij_flat / (2 alpha), the K of tau_source_K = kcfc.
+//  Delta_flat psi: the 7-point second-order stencil (the multigrid operator's), psi =
+//  adm.psi4^(1/4) with the mesh ghost cells. psi, alpha, beta, Adual are the last CFC
+//  solve's (solve_interval); Utilde is the current state, so H_X measures both the solve
+//  defect and the drift since that solve. Interior cells of every leaf MeshBlock, flat
+//  coordinate volume. Regions: "star" (rho0 >= web_ham_rho_min) and "all" (whole mesh).
+//  out[14]: 0 L2(H_X) star, 1 L2(H_X) all, 2 max|H_X| star, 3 L2(H_Lb) star, 4 L2(H_Lb) all,
+//  5 max|H_Lb| star, 6 L2(2 pi Utilde/psi) star, 7 same all, 8 L2|Ahat_Lb - Ahat_X| star,
+//  9 L2|Ahat_X| star, 10 L2|Ahat_Lb| star, 11 V_star, 12 ncycle, 13 cfc solve_interval.
+//  L2(q) = sqrt(sum q^2 dV / sum dV). Reads state, writes nothing to it.
+template <int NG>
+void GrassHamiltonianKernel(Mesh *pm, Real rho_min, Real *ls, Real *lm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  auto &indcs = pm->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nmb = pmbp->nmb_thispack;
+  auto &u0 = pmbp->pmhd->u0;
+  auto &w0 = pmbp->pmhd->w0;
+  auto &adm = pmbp->padm->adm;
+  auto &size = pmbp->pmb->mb_size;
+  const int imap[3][3] = {{S11, S12, S13}, {S12, S22, S23}, {S13, S23, S33}};
+  DvceArray1D<Real> sums("grass_ham_sums", 11);
+  DvceArray1D<Real> maxs("grass_ham_maxs", 2);
+  par_for("grass_ham", DevExeSpace(), 0, nmb-1, ks, ks+nx3-1, js, js+nx2-1, is, is+nx1-1,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    const Real dx1 = size.d_view(m).dx1, dx2 = size.d_view(m).dx2, dx3 = size.d_view(m).dx3;
+    const Real dV = dx1*dx2*dx3;
+    const Real idx[] = {1.0/dx1, 1.0/dx2, 1.0/dx3};
+    auto psi_at = [&](int kk, int jj, int ii) { return Kokkos::pow(adm.psi4(m,kk,jj,ii), 0.25); };
+    const Real psi = psi_at(k, j, i);
+    const Real lap = (psi_at(k,j,i+1) + psi_at(k,j,i-1) - 2.0*psi)*idx[0]*idx[0]
+                   + (psi_at(k,j+1,i) + psi_at(k,j-1,i) - 2.0*psi)*idx[1]*idx[1]
+                   + (psi_at(k+1,j,i) + psi_at(k-1,j,i) - 2.0*psi)*idx[2]*idx[2];
+    const Real ut = u0(m,IEN,k,j,i) + u0(m,IDN,k,j,i);
+    const Real mat = 2.0*M_PI*ut/psi;
+    const Real psi2 = psi*psi, ipsi7 = 1.0/(psi2*psi2*psi2*psi);
+    // K_Lb = (L_beta gamma)^TF / (2 alpha), as AddTauSourceKCFC
+    Real g3d[NSPMETRIC] = {adm.g_dd(m,0,0,k,j,i), adm.g_dd(m,0,1,k,j,i),
+                           adm.g_dd(m,0,2,k,j,i), adm.g_dd(m,1,1,k,j,i),
+                           adm.g_dd(m,1,2,k,j,i), adm.g_dd(m,2,2,k,j,i)};
+    Real detg = adm::SpatialDet(g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33]);
+    Real g3u[NSPMETRIC] = {0.};
+    adm::SpatialInv(1.0/detg, g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33],
+                    &g3u[S11], &g3u[S12], &g3u[S13], &g3u[S22], &g3u[S23], &g3u[S33]);
+    Real dbeta_du[3][3], dg_ddd[3][3][3];
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        dbeta_du[b][a] = Dx<NG>(b, idx, adm.beta_u, m, a, k, j, i);
+        for (int c = 0; c < 3; ++c) { dg_ddd[c][a][b] = Dx<NG>(c, idx, adm.g_dd, m, a, b, k, j, i); }
+      }
+    }
+    Real Lg[3][3], tr = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        Real v = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          v += adm.beta_u(m,c,k,j,i)*dg_ddd[c][a][b]
+               + g3d[imap[a][c]]*dbeta_du[b][c] + g3d[imap[b][c]]*dbeta_du[a][c];
+        }
+        Lg[a][b] = v; tr += g3u[imap[a][b]]*v;
+      }
+    }
+    const Real ia2 = 0.5/adm.alpha(m,k,j,i);
+    Real aL2 = 0.0, aX2 = 0.0, dA2 = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        Real aL = psi2*(Lg[a][b] - tr*g3d[imap[a][b]]/3.0)*ia2;
+        Real aX = psi2*adm.vK_dd(m,a,b,k,j,i);
+        aL2 += aL*aL; aX2 += aX*aX; dA2 += (aL - aX)*(aL - aX);
+      }
+    }
+    const Real hX = lap + mat + 0.125*aX2*ipsi7;
+    const Real hL = lap + mat + 0.125*aL2*ipsi7;
+    Kokkos::atomic_add(&sums(1), dV);
+    Kokkos::atomic_add(&sums(3), hX*hX*dV);
+    Kokkos::atomic_add(&sums(5), hL*hL*dV);
+    Kokkos::atomic_add(&sums(7), mat*mat*dV);
+    if (w0(m,IDN,k,j,i) >= rho_min) {
+      Kokkos::atomic_add(&sums(0), dV);
+      Kokkos::atomic_add(&sums(2), hX*hX*dV);
+      Kokkos::atomic_add(&sums(4), hL*hL*dV);
+      Kokkos::atomic_add(&sums(6), mat*mat*dV);
+      Kokkos::atomic_add(&sums(8), dA2*dV);
+      Kokkos::atomic_add(&sums(9), aX2*dV);
+      Kokkos::atomic_add(&sums(10), aL2*dV);
+      Kokkos::atomic_max(&maxs(0), fabs(hX));
+      Kokkos::atomic_max(&maxs(1), fabs(hL));
+    }
+  });
+  auto sums_h = Kokkos::create_mirror_view(sums);
+  Kokkos::deep_copy(sums_h, sums);
+  auto maxs_h = Kokkos::create_mirror_view(maxs);
+  Kokkos::deep_copy(maxs_h, maxs);
+  for (int q = 0; q < 11; ++q) { ls[q] = sums_h(q); }
+  for (int q = 0; q < 2; ++q) { lm[q] = maxs_h(q); }
+}
+
+void GrassHamiltonianDiag(Mesh *pm, Real *out) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  for (int q = 0; q < 14; ++q) { out[q] = std::numeric_limits<Real>::quiet_NaN(); }
+  if (pmbp->pcfc == nullptr || pmbp->padm == nullptr) { return; }
+  Real ls[11] = {0.0}, lm[2] = {0.0};
+  switch (pm->mb_indcs.ng) {
+    case 2: GrassHamiltonianKernel<2>(pm, grass_diag.ham_rho_min, ls, lm); break;
+    case 3: GrassHamiltonianKernel<3>(pm, grass_diag.ham_rho_min, ls, lm); break;
+    case 4: GrassHamiltonianKernel<4>(pm, grass_diag.ham_rho_min, ls, lm); break;
+    default: return;
+  }
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, ls, 11, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, lm, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  auto l2 = [](Real s, Real v) { return (v > 0.0) ? std::sqrt(s/v) : 0.0; };
+  out[0] = l2(ls[2], ls[0]); out[1] = l2(ls[3], ls[1]); out[2] = lm[0];
+  out[3] = l2(ls[4], ls[0]); out[4] = l2(ls[5], ls[1]); out[5] = lm[1];
+  out[6] = l2(ls[6], ls[0]); out[7] = l2(ls[7], ls[1]);
+  out[8] = l2(ls[8], ls[0]); out[9] = l2(ls[9], ls[0]); out[10] = l2(ls[10], ls[0]);
+  out[11] = ls[0];
+  out[12] = static_cast<Real>(pm->ncycle);
+  out[13] = static_cast<Real>(pmbp->pcfc->cfc_solve_interval_);
+}
+
 void GrassWebDiagnostics(Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   auto &indcs = pm->mb_indcs;
@@ -2583,7 +2723,13 @@ void GrassWebDiagnostics(Mesh *pm) {
   // written -- NaN without evolve_avec -- so the transport columns keep their numbers)
   const bool tr_on = grass_diag.transport;
   Real trc[22];
+  for (int q = 0; q < 22; ++q) { trc[q] = std::numeric_limits<Real>::quiet_NaN(); }
   if (tr_on) { GrassTransportDiag(pm, trc); }
+  // Hamiltonian-constraint block (columns 61-74, after the helicity and transport blocks,
+  // which are then always written -- NaN when off -- so the columns keep their numbers)
+  const bool ham_on = grass_diag.ham;
+  Real hmc[14];
+  if (ham_on) { GrassHamiltonianDiag(pm, hmc); }
   if (global_variable::my_rank != 0) { return; }
 
   // ---- host post-processing of the bins (rank 0) ----
@@ -2689,15 +2835,20 @@ void GrassWebDiagnostics(Mesh *pm) {
                    "5:E_out 6:Bbar_varpi_rms 7:bbar_phi_rms 8:alpha 9:Bbar_R_rms 10:alpha_R "
                    "11:W1_2d 12:W2_2d 13:W3_2d 14:W3_eq 15:mono_2d 16:tqM_2km 17:tqM_4km "
                    "18:tqM_6km 19:tqR_2km 20:tqR_4km 21:tqR_6km 22:C1 23:C2 24:rho_c 25:Mb "
-                   "26:tqM0_2km 27:tqM0_4km 28:tqM0_6km (m=0 Maxwell)%s%s\n",
-                   rho_lo, rho_hi, (hel_on || tr_on) ? " 29:H 30:H_box 31:C_cur 32:dHdt_emf "
+                   "26:tqM0_2km 27:tqM0_4km 28:tqM0_6km (m=0 Maxwell)%s%s%s\n",
+                   rho_lo, rho_hi, (hel_on || tr_on || ham_on) ? " 29:H 30:H_box 31:C_cur 32:dHdt_emf "
                    "33:dHdt_ideal 34:Amax 35:E_mag_box 36:curlA_err_all 37:curlA_err_mb "
                    "38:curlA_err_cf (helicity, R-051; box half-width hel_box_half)" : "",
-                   tr_on ? " 39:M_win 40:M0_win 41:Rt_win 42:A_win 43:sig_win 44:P_win "
+                   (tr_on || ham_on) ? " 39:M_win 40:M0_win 41:Rt_win 42:A_win 43:sig_win 44:P_win "
                    "45:bsqh_win 46:V_win (window sums of dV*q; mixed ^varpi_phi) 47:fplus "
                    "48:r_pearson 49:F_2km 50:F_4km 51:F_6km 52:Fmean_2km 53:Fmean_4km "
                    "54:Fmean_6km 55:Ffluc_2km 56:Ffluc_4km 57:Ffluc_6km 58:EM_2km 59:EM_4km "
-                   "60:EM_6km (transport, R-103; tqM+tqR = tqM+F+EM)" : "");
+                   "60:EM_6km (transport, R-103; tqM+tqR = tqM+F+EM)" : "",
+                   ham_on ? " 61:HX_L2_star 62:HX_L2_all 63:HX_max_star 64:HLb_L2_star "
+                   "65:HLb_L2_all 66:HLb_max_star 67:matter_L2_star 68:matter_L2_all "
+                   "69:dAhat_L2_star 70:AhatX_L2_star 71:AhatLb_L2_star 72:V_star 73:ncycle "
+                   "74:cfc_solve_interval (Hamiltonian constraint: X = solver Ahat = (LX), "
+                   "Lb = psi^6 (L beta)/(2 alpha); matter = 2 pi Utilde/psi)" : "");
       grass_diag.header_done = true;
     }
     std::fprintf(fp, "%.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e %.10e "
@@ -2708,11 +2859,14 @@ void GrassWebDiagnostics(Mesh *pm) {
                  (mono_all > 0.0) ? mono_bad/mono_all : 0.0, sums_h(2), sums_h(3), sums_h(4),
                  sums_h(5), sums_h(6), sums_h(7), c1, c2, rho_c, sums_h(15), tq_m0[0],
                  tq_m0[1], tq_m0[2]);
-    if (hel_on || tr_on) {
+    if (hel_on || tr_on || ham_on) {
       for (int q = 0; q < 10; ++q) { std::fprintf(fp, " %.10e", hel[q]); }
     }
-    if (tr_on) {
+    if (tr_on || ham_on) {
       for (int q = 0; q < 22; ++q) { std::fprintf(fp, " %.10e", trc[q]); }
+    }
+    if (ham_on) {
+      for (int q = 0; q < 14; ++q) { std::fprintf(fp, " %.10e", hmc[q]); }
     }
     std::fprintf(fp, "\n");
     std::fclose(fp);
@@ -2781,6 +2935,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     grass_diag.basename = pin->GetString("job", "basename");
     grass_diag.hel_box = pin->GetOrAddReal("problem", "hel_box_half", 10.0);
     grass_diag.transport = pin->GetOrAddBoolean("problem", "web_transport", false);
+    grass_diag.ham = pin->GetOrAddBoolean("problem", "web_hamiltonian", false);
+    if (grass_diag.ham) {
+      grass::GrassUnits u;
+      grass_diag.ham_rho_min = u.MassDensityCgsToCode(
+          pin->GetOrAddReal("problem", "web_ham_rho_min_cgs", 1.0e10));
+    }
     if (grass_diag.transport) {
       grass::GrassUnits u;
       grass_diag.tr_map_dt = pin->GetOrAddReal("problem", "web_transport_map_dt",

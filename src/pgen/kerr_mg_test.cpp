@@ -55,6 +55,8 @@
 //!                 every smooth_print (10) pairs (KMG VSMO); the dump/errors follow them
 //!   probe_r     : > 0: V at 7 points (+-r on the axes, r(1,1,1)/sqrt3) from the mp origin
 //!   chk_npts    : the PointMetric2 self-check points (kerr/synthetic)
+//!   tilt_test   : K-033 T2 (> 0: that many points, then return; see TiltTest);
+//!                 kerr_spin_axis_theta/phi: tilt the kerr coefficients of every test
 //!   the driver's options: mg_outer_bc_vec (kelvin | zerofixed), mp_source, mp_outer,
 //!   mp_x01..3, smoother, edge_fill, mg_* as for the scalar driver.
 //!
@@ -290,6 +292,125 @@ void MetricCheck(const char *tag, const cfc::kmg::CoefSource &cs, const Real lo[
       std::printf("KMG %s npts %d fd %.1e max|dgt2-dgt| %.3e max|ddgt-FD| %.3e "
                   "max|ddgt| %.3e max|gt2-gt| %.3e\n", tag, np, fd, o[0], o[1], o[2], o[3]);
       std::fflush(stdout);
+    }
+  }
+}
+
+//! K-033 T2 (RK-059 §4): the tilted spin axis. For each "th:ph" (degrees) in tilt_angles,
+//! tilt_test hash-random offsets x from the hole (r in [tilt_r1, tilt_r2] M, isotropic
+//! directions); T = the tilted table at x, Z = the +z table at x' = R^T x. Invariants
+//! (independent of KerrRotateNodeM's index algebra):
+//!   alpha: |a_T - a_Z|/a;  tr g, tr K (g^flat traces) relative;  x.g.x and x.K.x against
+//!   x'.g.x' (relative to |x|^2 tr/3);  x.grad alpha against x'.grad alpha (rel. |grad a||x|);
+//!   x x . dd g_ij . x x (rel.);  beta about s: |s.beta|/|beta|, |x.beta|/(|x||beta|) for the
+//!   tilted node beside the same for the +z node (s = e_z), the baseline.
+//! th = 0 rows: every node entry of T against Z at the same x (axisymmetry; the tilted
+//! code path against the original). Then the PointMetric2 self-check (KMG TCHK, finite
+//! differences of the tilted values) in a cube of half-width tilt_chk about the hole.
+void TiltTest(ParameterInput *pin, const cfc::kmg::CoefSource &cs) {
+  const std::string B = "problem";
+  const int np = pin->GetInteger(B, "tilt_test");
+  const Real r1 = pin->GetOrAddReal(B, "tilt_r1", 1.5), r2 = pin->GetOrAddReal(B, "tilt_r2", 30.0);
+  const std::string al = pin->GetOrAddString(B, "tilt_angles", "45:30,90:0,135:60,180:0,0:40");
+  std::vector<std::array<Real, 2>> ang;
+  {
+    std::stringstream ss(al);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      const size_t c = tok.find(':');
+      ang.push_back({std::stod(tok.substr(0, c)), std::stod(tok.substr(c + 1))});
+    }
+  }
+  constexpr int NQ = 11;
+  DvceArray2D<Real> e("tilt_err", np, NQ);
+  const Real mb = cs.m_bh;
+  for (auto &a : ang) {
+    cfc::KerrTable tz = cs.tab, tt = cs.tab;
+    tz.tilt = false;
+    tt.tilt = true;
+    cfc::KerrSpinAxisMatrix(a[0], a[1], tt.rs);
+    const bool th0 = (a[0] == 0.0);
+    Real R[3][3];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) R[i][j] = tt.rs[i][j];
+    const Real R00 = R[0][0], R01 = R[0][1], R02 = R[0][2], R10 = R[1][0], R11 = R[1][1],
+               R12 = R[1][2], R20 = R[2][0], R21 = R[2][1], R22 = R[2][2];
+    Kokkos::parallel_for("k033_tilt", Kokkos::RangePolicy<>(DevExeSpace(), 0, np),
+    KOKKOS_LAMBDA(const int n) {
+      using namespace cfc::kerr_impl;  // NOLINT(build/namespaces)
+      auto h = [&](uint64_t z) {
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30))*0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27))*0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        return static_cast<Real>(z >> 11)*(1.0/9007199254740992.0);
+      };
+      const uint64_t b = 3*static_cast<uint64_t>(n);
+      const Real cth = 2.0*h(b) - 1.0, phi = 6.283185307179586*h(b + 1);
+      const Real rr = mb*(r1 + (r2 - r1)*h(b + 2));
+      const Real sth = sqrt(fmax(0.0, 1.0 - cth*cth));
+      const Real x[3] = {rr*sth*cos(phi), rr*sth*sin(phi), rr*cth};
+      const Real xp[3] = {R00*x[0] + R10*x[1] + R20*x[2], R01*x[0] + R11*x[1] + R21*x[2],
+                          R02*x[0] + R12*x[1] + R22*x[2]};
+      const Real s[3] = {R02, R12, R22};
+      Real vt[cfc::kKnNV], vz[cfc::kKnNV];
+      cfc::KerrNodeCartesian(tt, mb, x[0], x[1], x[2], vt, false);
+      cfc::KerrNodeCartesian(tz, mb, xp[0], xp[1], xp[2], vz, false);
+      auto quad = [&](const Real *T, const Real *y) {   // y.T.y, T packed (Sym order)
+        Real q = 0.0;
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) q += y[i]*T[Sym(i, j)]*y[j];
+        return q;
+      };
+      const Real trg = vt[0] + vt[3] + vt[5], trgz = vz[0] + vz[3] + vz[5];
+      const Real trk = vt[6] + vt[9] + vt[11], trkz = vz[6] + vz[9] + vz[11];
+      const Real x2 = x[0]*x[0] + x[1]*x[1] + x[2]*x[2];
+      e(n, 0) = fabs(vt[12] - vz[12])/fabs(vz[12]);
+      e(n, 1) = fabs(trg - trgz)/fabs(trgz);
+      e(n, 2) = fabs(trk - trkz)/fmax(fabs(vz[6]) + fabs(vz[9]) + fabs(vz[11]), 1e-300);
+      e(n, 3) = fabs(quad(vt, x) - quad(vz, xp))/(x2*fabs(trgz)/3.0);
+      e(n, 4) = fabs(quad(vt + 6, x) - quad(vz + 6, xp))/
+                fmax(x2*(fabs(vz[6]) + fabs(vz[9]) + fabs(vz[11]))/3.0, 1e-300);
+      const Real ga = x[0]*vt[cfc::kKnDA] + x[1]*vt[cfc::kKnDA + 1] + x[2]*vt[cfc::kKnDA + 2];
+      const Real gz = xp[0]*vz[cfc::kKnDA] + xp[1]*vz[cfc::kKnDA + 1] + xp[2]*vz[cfc::kKnDA + 2];
+      const Real gn = sqrt(vz[cfc::kKnDA]*vz[cfc::kKnDA] + vz[cfc::kKnDA + 1]*vz[cfc::kKnDA + 1] +
+                           vz[cfc::kKnDA + 2]*vz[cfc::kKnDA + 2])*sqrt(x2);
+      e(n, 5) = fabs(ga - gz)/fmax(gn, 1e-300);
+      Real dt = 0.0, dz = 0.0, dn = 0.0;   // x^k x^l x^i x^j d_kl g_ij
+      for (int k = 0; k < 3; ++k) for (int l = 0; l < 3; ++l) {
+        const Real *Tt = vt + cfc::kKnDDG + 6*Sym(k, l), *Tz = vz + cfc::kKnDDG + 6*Sym(k, l);
+        dt += x[k]*x[l]*quad(Tt, x); dz += xp[k]*xp[l]*quad(Tz, xp);
+        for (int q = 0; q < 6; ++q) dn = fmax(dn, fabs(Tz[q]));
+      }
+      e(n, 6) = fabs(dt - dz)/fmax(dn*x2*x2, 1e-300);
+      const Real bt = sqrt(vt[13]*vt[13] + vt[14]*vt[14] + vt[15]*vt[15]);
+      const Real bz = sqrt(vz[13]*vz[13] + vz[14]*vz[14] + vz[15]*vz[15]);
+      e(n, 7) = fabs(s[0]*vt[13] + s[1]*vt[14] + s[2]*vt[15])/fmax(bt, 1e-300);
+      e(n, 8) = fabs(x[0]*vt[13] + x[1]*vt[14] + x[2]*vt[15])/fmax(bt*sqrt(x2), 1e-300);
+      e(n, 9) = fabs(vz[15])/fmax(bz, 1e-300);   // baseline: e_z . beta of the +z node at x'
+      Real ax = 0.0;
+      if (th0) {   // axisymmetry: the tilted path at x against the original at x
+        Real w[cfc::kKnNV];
+        cfc::KerrNodeCartesian(tz, mb, x[0], x[1], x[2], w, false);
+        for (int q = 0; q < cfc::kKnNV; ++q) ax = fmax(ax, fabs(vt[q] - w[q])/fmax(1.0, fabs(w[q])));
+      }
+      e(n, 10) = ax;
+    });
+    auto eh = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), e);
+    Real mx[NQ] = {};
+    for (int n = 0; n < np; ++n) for (int q = 0; q < NQ; ++q) mx[q] = std::fmax(mx[q], eh(n, q));
+    if (Root()) {
+      std::printf("KMG TILT th %.1f ph %.1f s (%.6f %.6f %.6f) npts %d r %.2f-%.2f | alpha %.3e "
+                  "trg %.3e trK %.3e xgx %.3e xKx %.3e xda %.3e xxddgxx %.3e | s.b %.3e x.b %.3e "
+                  "(z base %.3e) | axisym %.3e\n", a[0], a[1], R[0][2], R[1][2], R[2][2], np, r1,
+                  r2, mx[0], mx[1], mx[2], mx[3], mx[4], mx[5], mx[6], mx[7], mx[8], mx[9], mx[10]);
+      std::fflush(stdout);
+    }
+    const Real hc = pin->GetOrAddReal(B, "tilt_chk", 8.0);
+    if (hc > 0.0) {
+      cfc::kmg::CoefSource c2 = cs;
+      c2.tab = tt;
+      const Real lo[3] = {cs.xbh[0] - hc, cs.xbh[1] - hc, cs.xbh[2] - hc};
+      const Real len[3] = {2.0*hc, 2.0*hc, 2.0*hc};
+      MetricCheck("TCHK", c2, lo, len, pin->GetOrAddInteger(B, "chk_npts", 20000));
     }
   }
 }
@@ -680,6 +801,18 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     cs.xbh[0] = pin->GetOrAddReal(B, "xbh1", 0.0);
     cs.xbh[1] = pin->GetOrAddReal(B, "xbh2", 0.0);
     cs.xbh[2] = pin->GetOrAddReal(B, "xbh3", 0.0);
+    if (pin->GetOrAddInteger(B, "tilt_test", 0) > 0) {   // K-033 T2 only
+      TiltTest(pin, cs);
+      return;
+    }
+    // K-033: kerr_spin_axis_theta/phi in <problem> tilt every test below (default +z)
+    const Real sth = pin->GetOrAddReal(B, "kerr_spin_axis_theta", 0.0);
+    const Real sph = pin->GetOrAddReal(B, "kerr_spin_axis_phi", 0.0);
+    if (sth != 0.0 || sph != 0.0) {
+      cs.tab.tilt = true;
+      cfc::KerrSpinAxisMatrix(sth, sph, cs.tab.rs);
+      if (Root()) std::printf("KMG SPIN_AXIS th %.3f ph %.3f\n", sth, sph);
+    }
     cs.exact = pin->GetOrAddBoolean(B, "exact", false);
     cs.src_exact = pin->GetOrAddBoolean(B, "src_exact", false);
     if (pin->GetOrAddBoolean(B, "kerr_blend", false)) {

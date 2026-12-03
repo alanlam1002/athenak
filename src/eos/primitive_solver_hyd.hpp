@@ -793,6 +793,10 @@ class PrimitiveSolverHydro {
   bool mlk_on = false;
   DvceArray5D<Real> mlk_psi0, mlk_ap0, mlk_b0;   // background views (DynGRMHD, per stage)
   DvceArray5D<Real> mlk_c0;                      // tau, S_1..3 before the stage's C2P
+  // K-033: tilted spin axis (DynGRMHD copies CFC's): J about s = mlk_s through bc_center,
+  // J_s = s . (r x S); false (default): the original J_z code
+  bool mlk_tilt = false;
+  Real mlk_s[3] = {0.0, 0.0, 1.0};
   static constexpr int kMlkLen = 8 + 2*kMlNC;    // T,J: pre, end, u1, Fout; then X_T, X_J by class
   Real mlk_stage[4][kMlkLen] = {};
 
@@ -807,6 +811,9 @@ class PrimitiveSolverHydro {
     const bool exc = pmy_pack->pcoord->coord_data.bh_excise;
     auto &xm = pmy_pack->pcoord->excision_floor;
     const Real cx = pmy_pack->padm->bc_center[0], cy = pmy_pack->padm->bc_center[1];
+    const Real cz = pmy_pack->padm->bc_center[2];
+    const bool tl = mlk_tilt;
+    const Real s0 = mlk_s[0], s1 = mlk_s[1], s2 = mlk_s[2];
     Real ts = 0.0, jj = 0.0;
     Kokkos::parallel_reduce("mlk_sum", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
     KOKKOS_LAMBDA(const int idx, Real &t0, Real &j0) {
@@ -822,7 +829,13 @@ class PrimitiveSolverHydro {
       const Real y = CellCenterX(j - js, nx2, sz.x2min, sz.x2max) - cy;
       t0 += (al*(a(m, IEN, k, j, i) + a(m, IDN, k, j, i)) - b0(m, 0, k, j, i)*a(m, IM1, k, j, i)
              - b0(m, 1, k, j, i)*a(m, IM2, k, j, i) - b0(m, 2, k, j, i)*a(m, IM3, k, j, i))*dv;
-      j0 += (x*a(m, IM2, k, j, i) - y*a(m, IM1, k, j, i))*dv;
+      if (tl) {
+        const Real z = CellCenterX(k - ks, nx3, sz.x3min, sz.x3max) - cz;
+        const Real f1 = a(m, IM1, k, j, i), f2 = a(m, IM2, k, j, i), f3 = a(m, IM3, k, j, i);
+        j0 += (s0*(y*f3 - z*f2) + s1*(z*f1 - x*f3) + s2*(x*f2 - y*f1))*dv;
+      } else {
+        j0 += (x*a(m, IM2, k, j, i) - y*a(m, IM1, k, j, i))*dv;
+      }
     }, Kokkos::Sum<Real>(ts), Kokkos::Sum<Real>(jj));
     tsum = ts; jsum = jj;
   }
@@ -844,6 +857,9 @@ class PrimitiveSolverHydro {
     const bool exc = pmy_pack->pcoord->coord_data.bh_excise;
     auto &xm = pmy_pack->pcoord->excision_floor;
     const Real cx = pmy_pack->padm->bc_center[0], cy = pmy_pack->padm->bc_center[1];
+    const Real cz = pmy_pack->padm->bc_center[2];
+    const bool tl = mlk_tilt;
+    const Real s0 = mlk_s[0], s1 = mlk_s[1], s2 = mlk_s[2];
     Real a = 0.0, b = 0.0;
     Kokkos::parallel_reduce("mlk_fout", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
     KOKKOS_LAMBDA(const int idx, Real &t0, Real &j0) {
@@ -861,10 +877,17 @@ class PrimitiveSolverHydro {
       const Real bb[3] = {b0(m, 0, k, j, i), b0(m, 1, k, j, i), b0(m, 2, k, j, i)};
       const Real x = CellCenterX(i - is, nx1, sz.x1min, sz.x1max) - cx;
       const Real y = CellCenterX(j - js, nx2, sz.x2min, sz.x2max) - cy;
+      const Real z = tl ? CellCenterX(k - ks, nx3, sz.x3min, sz.x3max) - cz : 0.0;
       auto tj = [&](const DvceArray5D<Real> &f, int kk, int jj, int ii, Real ar, Real sg) {
         t0 += sg*ar*(al*(f(m, IEN, kk, jj, ii) + f(m, IDN, kk, jj, ii)) - bb[0]*f(m, IM1, kk, jj, ii)
                      - bb[1]*f(m, IM2, kk, jj, ii) - bb[2]*f(m, IM3, kk, jj, ii));
-        j0 += sg*ar*(x*f(m, IM2, kk, jj, ii) - y*f(m, IM1, kk, jj, ii));
+        if (tl) {
+          const Real f1 = f(m, IM1, kk, jj, ii), f2 = f(m, IM2, kk, jj, ii);
+          const Real f3 = f(m, IM3, kk, jj, ii);
+          j0 += sg*ar*(s0*(y*f3 - z*f2) + s1*(z*f1 - x*f3) + s2*(x*f2 - y*f1));
+        } else {
+          j0 += sg*ar*(x*f(m, IM2, kk, jj, ii) - y*f(m, IM1, kk, jj, ii));
+        }
       };
       const Real a1f = sz.dx2*sz.dx3, a2f = sz.dx1*sz.dx3, a3f = sz.dx1*sz.dx2;
       if (i == is && sz.x1min <= mx1 + tol) tj(flx.x1f, k, j, i, a1f, -1.0);
@@ -890,6 +913,9 @@ class PrimitiveSolverHydro {
     const bool exc = pmy_pack->pcoord->coord_data.bh_excise;
     auto &xm = pmy_pack->pcoord->excision_floor;
     const Real cx = pmy_pack->padm->bc_center[0], cy = pmy_pack->padm->bc_center[1];
+    const Real cz = pmy_pack->padm->bc_center[2];
+    const bool tl = mlk_tilt;
+    const Real s0 = mlk_s[0], s1 = mlk_s[1], s2 = mlk_s[2];
     for (int c = 0; c < kMlNC; ++c) {
       const Real cc = static_cast<Real>(c);
       Real st = 0.0, sj = 0.0;
@@ -913,7 +939,12 @@ class PrimitiveSolverHydro {
         const Real y = CellCenterX(j - js, nx2, sz.x2min, sz.x2max) - cy;
         t0 += (al*(dE + dD) - b0(m, 0, k, j, i)*d1 - b0(m, 1, k, j, i)*d2
                - b0(m, 2, k, j, i)*d3)*dv;
-        j0 += (x*d2 - y*d1)*dv;
+        if (tl) {
+          const Real z = CellCenterX(k - ks, nx3, sz.x3min, sz.x3max) - cz;
+          j0 += (s0*(y*d3 - z*d2) + s1*(z*d1 - x*d3) + s2*(x*d2 - y*d1))*dv;
+        } else {
+          j0 += (x*d2 - y*d1)*dv;
+        }
       }, Kokkos::Sum<Real>(st), Kokkos::Sum<Real>(sj));
       xt[c] = st; xj[c] = sj;
     }

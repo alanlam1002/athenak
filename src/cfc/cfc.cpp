@@ -683,6 +683,36 @@ CFC::CFC(MeshBlockPack *pmbp, ParameterInput *pin) :
       if (pin->GetOrAddBoolean("cfc", "kerr_row0_exact", true)) {
         KerrSetRow0Exact(*kerr_table_);
       }
+      // K-033 (RK-059): <cfc> kerr_spin_axis_theta/phi (degrees), read without GetOrAdd.
+      // Absent or both 0: nothing stored, the +z path (bitwise). Otherwise the table carries
+      // R = R_z(phi) R_y(theta) and KerrNodeCartesian evaluates in the spin frame.
+      Real sth = 0.0, sph = 0.0;
+      if (pin->DoesParameterExist("cfc", "kerr_spin_axis_theta")) {
+        sth = pin->GetReal("cfc", "kerr_spin_axis_theta");
+      }
+      if (pin->DoesParameterExist("cfc", "kerr_spin_axis_phi")) {
+        sph = pin->GetReal("cfc", "kerr_spin_axis_phi");
+      }
+      if (sth != 0.0 || sph != 0.0) {
+        if (!(kerr_table_->a > 0.0)) {
+          throw std::runtime_error("<cfc> kerr_spin_axis_theta/phi: a tilted spin axis "
+                                   "needs a > 0 (the a = 0 table has no axis)");
+        }
+        if (pin->GetOrAddString("problem", "test_flow", "none") == "fm_torus" ||
+            pin->GetOrAddReal("cfc", "kerr_v4_dt", 0.0) > 0.0) {
+          throw std::runtime_error("<cfc> kerr_spin_axis_theta/phi: not with the FM torus or"
+                                   " the V4 diagnostics (their xi and J_z are about z)");
+        }
+        kerr_table_->tilt = true;
+        KerrSpinAxisMatrix(sth, sph, kerr_table_->rs);
+        for (int a = 0; a < 3; ++a) { kerr_shat_[a] = kerr_table_->rs[a][2]; }
+        kerr_tilt_ = true;
+        if (global_variable::my_rank == 0) {
+          std::cout << std::setprecision(15) << "KERR SPIN_AXIS theta = " << sth
+                    << " phi = " << sph << " deg: s = (" << kerr_shat_[0] << ", "
+                    << kerr_shat_[1] << ", " << kerr_shat_[2] << ")" << std::endl;
+        }
+      }
     } catch (const std::exception &e) {
       std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
                 << std::endl << e.what() << std::endl;

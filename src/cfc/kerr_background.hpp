@@ -90,6 +90,11 @@ struct KerrTable {
   Real u0 = 0, hu = 0, ht = 0, rmin = 0, rmax = 0;
   Real a = 0, azimuth_c = 0;
   Real p[4] = {-2, 0, 0, 1};  // fallback exponents: g, K, alpha, beta
+  // K-033 (RK-059): <cfc> kerr_spin_axis_theta/phi. tilt = false (default): the spin is +z and
+  // KerrNodeCartesian takes its original path. tilt = true: rs = R_z(phi_s) R_y(theta_s), the
+  // rotation taking e_z to the spin unit vector s (KerrSpinAxisMatrix).
+  bool tilt = false;
+  Real rs[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
   // KSTAB spectral (all segments)
   int nseg = 0, kmax = 0;
   Real r1 = 0;
@@ -464,14 +469,62 @@ void KerrRotateNode(Real c, Real s, const Real *v0, Real *v) {
 }
 
 //----------------------------------------------------------------------------------------
+//! \fn void KerrRotateNodeM(const Real R[3][3], const Real *v0, Real *v)
+//! \brief K-033: KerrRotateNode for a general rotation matrix R (the same operations: the
+//! field indices, the first-derivative index, the second-derivative pair). A separate copy,
+//! so that KerrRotateNode's R_z code (the untilted path) is unchanged.
+KOKKOS_INLINE_FUNCTION
+void KerrRotateNodeM(const Real R[3][3], const Real *v0, Real *v) {
+  using namespace kerr_impl;  // NOLINT(build/namespaces)
+  ActFields(R, v0, v, false);
+  Real Pr[3][16];
+  for (int k = 0; k < 3; ++k) {
+    Real d[16];
+    NodeD1(v0, k, d);
+    ActFields(R, d, Pr[k], false);
+  }
+  for (int k = 0; k < 3; ++k) {
+    Real d[16];
+    for (int q = 0; q < 16; ++q) { d[q] = R[k][0]*Pr[0][q] + R[k][1]*Pr[1][q] + R[k][2]*Pr[2][q]; }
+    NodeSetD1(v, k, d);
+  }
+  Real Qr[6][6];
+  for (int m = 0; m < 6; ++m) {
+    Real T0[3][3];
+    for (int q = 0; q < 6; ++q) {
+      T0[IdxI(q)][IdxJ(q)] = v0[kKnDDG + 6*m + q];
+      T0[IdxJ(q)][IdxI(q)] = v0[kKnDDG + 6*m + q];
+    }
+    for (int q = 0; q < 6; ++q) {
+      const int i = IdxI(q), j = IdxJ(q);
+      Real a = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        for (int l = 0; l < 3; ++l) { a += R[i][k]*R[j][l]*T0[k][l]; }
+      }
+      Qr[m][q] = a;
+    }
+  }
+  for (int m = 0; m < 6; ++m) {
+    const int k = IdxI(m), l = IdxJ(m);
+    for (int q = 0; q < 6; ++q) {
+      Real a = 0.0;
+      for (int aa = 0; aa < 3; ++aa) {
+        for (int b = 0; b < 3; ++b) { a += R[k][aa]*R[l][b]*Qr[Sym(aa, b)][q]; }
+      }
+      v[kKnDDG + 6*m + q] = a;
+    }
+  }
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn void KerrNodeCartesian(const KerrTable &t, Real m_bh, Real x, Real y, Real z,
 //!                            Real *v, bool exact)
 //! \brief The 100 node values at the Cartesian offset (x, y, z) from the hole, for a hole of
 //! mass m_bh (the table has M = 1: evaluated at x/m_bh; K, first derivatives scaled by
 //! 1/m_bh, d K and second derivatives by 1/m_bh^2).
 KOKKOS_INLINE_FUNCTION
-void KerrNodeCartesian(const KerrTable &t, Real m_bh, Real x, Real y, Real z, Real *v,
-                       bool exact) {
+void KerrNodeCartesianZ(const KerrTable &t, Real m_bh, Real x, Real y, Real z, Real *v,
+                        bool exact) {
   const Real im = 1.0/m_bh;
   const Real xs = x*im, ys = y*im, zs = z*im;
   const Real rho = std::sqrt(xs*xs + ys*ys);
@@ -490,6 +543,36 @@ void KerrNodeCartesian(const KerrTable &t, Real m_bh, Real x, Real y, Real z, Re
     for (int q = kKnDDG; q < kKnDA; ++q) { v[q] *= im*im; }   // d d g and d K
     for (int q = kKnDA; q < kKnNV; ++q) { v[q] *= im; }
   }
+}
+
+//! \fn void KerrNodeCartesian(...)
+//! \brief K-033: the spin along +z (t.tilt false): KerrNodeCartesianZ, unchanged. Tilted spin
+//! s = rs e_z: the node of the z-spin hole at the offset rs^T x (the spin frame), then rs on
+//! every index (KerrRotateNodeM).
+KOKKOS_INLINE_FUNCTION
+void KerrNodeCartesian(const KerrTable &t, Real m_bh, Real x, Real y, Real z, Real *v,
+                       bool exact) {
+  if (!t.tilt) {
+    KerrNodeCartesianZ(t, m_bh, x, y, z, v, exact);
+    return;
+  }
+  const Real xp = t.rs[0][0]*x + t.rs[1][0]*y + t.rs[2][0]*z;
+  const Real yp = t.rs[0][1]*x + t.rs[1][1]*y + t.rs[2][1]*z;
+  const Real zp = t.rs[0][2]*x + t.rs[1][2]*y + t.rs[2][2]*z;
+  Real w[kKnNV];
+  KerrNodeCartesianZ(t, m_bh, xp, yp, zp, w, exact);
+  KerrRotateNodeM(t.rs, w, v);
+}
+
+//! \fn void KerrSpinAxisMatrix(Real theta_deg, Real phi_deg, Real R[3][3])
+//! \brief K-033: R = R_z(phi) R_y(theta), so that R e_z = (sin th cos ph, sin th sin ph, cos th).
+inline void KerrSpinAxisMatrix(Real theta_deg, Real phi_deg, Real R[3][3]) {
+  const Real d2r = 3.14159265358979323846/180.0;
+  const Real ct = std::cos(theta_deg*d2r), st = std::sin(theta_deg*d2r);
+  const Real cp = std::cos(phi_deg*d2r), sp = std::sin(phi_deg*d2r);
+  R[0][0] = cp*ct; R[0][1] = -sp; R[0][2] = cp*st;
+  R[1][0] = sp*ct; R[1][1] = cp;  R[1][2] = sp*st;
+  R[2][0] = -st;   R[2][1] = 0.0; R[2][2] = ct;
 }
 
 //! \fn Inv3Sym(g, gi) -> det

@@ -871,6 +871,9 @@ class CFC {
   // ghosts included) about the hole position the current metric was assembled with --
   // filled on first use (e.g. a restart's first sources) or after a regrid
   bool KerrOn() const { return kerr_background_; }
+  // K-033 (RK-059): the spin axis (default +z, kerr_tilt_ false); s = kerr_shat_
+  bool KerrTilt() const { return kerr_tilt_; }
+  const Real *KerrSpinHat() const { return kerr_shat_; }
   const DvceArray5D<Real> &KerrBgForSources();
 
   // <problem> star_vel_mode = coordinate (RK-034/K-012; default eulerian = never
@@ -938,6 +941,8 @@ class CFC {
   bool kerr_resid_prolong_ = false;   // K-029 <cfc> kerr_regrid_residual_prolong
   bool kerr_resid_pending_ = false;   // K-029: u_adm holds residuals (between pre and post)
   std::shared_ptr<KerrTable> kerr_table_;
+  bool kerr_tilt_ = false;                 // K-033 <cfc> kerr_spin_axis_theta/phi
+  Real kerr_shat_[3] = {0.0, 0.0, 1.0};
   // D3 (K-004 A1): gt blended to flat between kerr_blend_r1_ and kerr_blend_r2_ (mesh
   // units about the hole; 0 = off), for W1 and the Kerr MG coefficients alike.
   // kerr_r_ah_{min,max}_: min/max over theta of the horizon r_f (F1), times M.

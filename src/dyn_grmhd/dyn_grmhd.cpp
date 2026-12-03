@@ -1013,6 +1013,10 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
     eos.mlk_psi0 = pmy_pack->pcfc->u_psi0;
     eos.mlk_ap0 = pmy_pack->pcfc->u_alpha0_psi0;
     eos.mlk_b0 = pmy_pack->pcfc->u_beta0;
+    if (pmy_pack->pcfc->KerrTilt()) {   // K-033: J about the spin axis
+      eos.mlk_tilt = true;
+      for (int a = 0; a < 3; ++a) eos.mlk_s[a] = pmy_pack->pcfc->KerrSpinHat()[a];
+    }
   }
   eos.MassLedgerPre(stage);
   if (pmclose != nullptr) pmclose->StagePre(stage);

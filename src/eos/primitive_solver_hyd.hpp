@@ -356,8 +356,7 @@ class PrimitiveSolverHydro {
     // FIXME(JMF): We can short-circuit the primitive solve if FOFC is already enabled
     // due to a maximum principle violation.
     int count_errs=0;
-    Kokkos::parallel_reduce("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
-    KOKKOS_LAMBDA(const int &idx, int &sumerrs) {
+    auto c2p_fn_ = KOKKOS_LAMBDA(const int &idx, int &sumerrs) {
       int m = (idx)/nkji;
       int k = (idx - m*nkji)/nji;
       int j = (idx - m*nkji - k*nji)/ni;
@@ -560,7 +559,17 @@ class PrimitiveSolverHydro {
           }
         }
       }
-    }, Kokkos::Sum<int>(count_errs));
+    };
+    {
+      static bool c2p_size_printed_ = false;   // cfc_opt diagnostic (S-015 B)
+      if (!c2p_size_printed_ && global_variable::my_rank == 0) {
+        std::cout << "CFCOPT pshyd_c2p functor bytes " << sizeof(c2p_fn_)
+                  << " (Kokkos-SYCL indirect launch if >= 1800)" << std::endl;
+        c2p_size_printed_ = true;
+      }
+    }
+    Kokkos::parallel_reduce("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+                            c2p_fn_, Kokkos::Sum<int>(count_errs));
 
     if (floors_only) {
       ps.GetEOSMutable().SetPrimitiveFloorFailure(prim_failure);

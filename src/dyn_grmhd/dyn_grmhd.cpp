@@ -36,6 +36,8 @@
 #include "eos/primitive-solver/piecewise_polytrope.hpp"
 #include "eos/primitive-solver/reset_floor.hpp"
 
+void CfcOptStateChecksum(Mesh *pm, int stage);   // cfc_opt diagnostic (driver.cpp), global
+
 namespace dyngr {
 
 // A dumb template function containing the switch statement needed to select an EOS.
@@ -377,6 +379,7 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
   int n3m1 = (indcs.nx3 > 1)? (indcs.nx3 + 2*ng - 1) : 0;
   eos.ConsToPrim(pmy_pack->pmhd->u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
                  pmy_pack->pmhd->w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
+  ::CfcOptStateChecksum(pmy_pack->pmesh, 100 + stage);   // right after con2prim, stage 100+s
   return TaskStatus::complete;
 }
 

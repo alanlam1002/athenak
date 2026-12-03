@@ -8,7 +8,8 @@
 //!                derivatives, the current quadrupole, linear and angular momentum, about
 //!                the hole (H) and about the stellar centroid (C);
 //!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
-//!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota).
+//!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota);
+//!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max).
 //! Off unless such an output block exists. Diagnostic only: everything here READS u0, w0,
 //! the ADM metric and the excision mask (no write to any solution array, no C2P, no
 //! exchange), so the solution is bitwise the same with the outputs on or off.
@@ -56,6 +57,8 @@ struct TDERedParams {
   Real rloc = 2.0, rholoc = 0.0;
   Real flux_r1 = 6.0, flux_r2 = 20.0, flux_dr = 2.0, mass_r = 6.0;
   Real hist_rcut = 3.0, hist_dE = 0.677/(16.4*16.4);
+  Real spin_r[3] = {1.0, 2.0, 4.0};   // tde_spin balls (M) about x_m
+  Real spin_rhofrac = 1.0e-3;         // tde_spin density region: rho > f rho_max, |x-x_m| < 4 M
 };
 TDERedParams tde_red;
 
@@ -156,6 +159,10 @@ void TDEReductionInit(ParameterInput *pin) {
   tde_red.flux_dr = pin->GetOrAddReal("problem", "red_flux_dr", 2.0);
   tde_red.mass_r = pin->GetOrAddReal("problem", "red_mass_r", 6.0);
   tde_red.hist_rcut = pin->GetOrAddReal("problem", "red_hist_rcut", 3.0);
+  tde_red.spin_r[0] = pin->GetOrAddReal("problem", "red_spin_r1", 1.0);
+  tde_red.spin_r[1] = pin->GetOrAddReal("problem", "red_spin_r2", 2.0);
+  tde_red.spin_r[2] = pin->GetOrAddReal("problem", "red_spin_r3", 4.0);
+  tde_red.spin_rhofrac = pin->GetOrAddReal("problem", "red_spin_rhofrac", 1.0e-3);
   {
     const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.677);
     const Real rt = pin->GetOrAddReal("problem", "red_rt", 16.4);
@@ -554,6 +561,95 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   for (Real x : h) V.push_back(x);
 }
 
+//------------------------------------------------------------------------------------------
+// tde_spin (R-299 2(b)): the local spin's sensitivity to the region. Four regions about the
+// rho_max cell x_m: balls |x - x_m| < red_spin_r1/r2/r3 (default 1, 2, 4 M) and the density
+// region rho > red_spin_rhofrac rho_max (default 1e-3) within the r3 ball. Per region, as
+// tde_moments' local region: pass A the D-weighted centroid c_q and mean velocity v_q
+// (relative to x_m, v_m), pass B relative to (c_q, v_q): M, the residual first moment
+// sum D (x - c) (3), J_spin from D (v - v_c) (3) and from S (3), I^ij about c (6).
+constexpr int kSpinNR = 4, kSpinA = 7, kSpinB = 16;
+
+void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  const TDECellAccess A = TDEAccess(pm);
+  Real rmax, cm[7];
+  TDERhoMaxCell(pmbp, A, rmax, cm);
+  const Real xm[3] = {cm[0], cm[1], cm[2]}, vm[3] = {cm[3], cm[4], cm[5]};
+  const Real r2q[3] = {tde_red.spin_r[0]*tde_red.spin_r[0], tde_red.spin_r[1]*tde_red.spin_r[1],
+                       tde_red.spin_r[2]*tde_red.spin_r[2]};
+  const Real rthr = tde_red.spin_rhofrac*rmax;
+  Real pa[kSpinNR*kSpinA];
+  fixred::FixSum<kSpinNR*kSpinA>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kSpinNR*kSpinA; ++n) t[n] = 0.0;
+    TDECell c; A.Get(m, k, j, i, c);
+    if (!c.ok) return;
+    Real Y[3], d2 = 0.0;
+    for (int a = 0; a < 3; ++a) { Y[a] = c.x[a] - xm[a]; d2 += Y[a]*Y[a]; }
+    const bool in[kSpinNR] = {d2 < r2q[0], d2 < r2q[1], d2 < r2q[2], d2 < r2q[2] && c.rho > rthr};
+    const Real dm = c.D*c.dV;
+    for (int q = 0; q < kSpinNR; ++q) {
+      if (!in[q]) continue;
+      Real *u = t + q*kSpinA;
+      u[0] = dm;
+      for (int a = 0; a < 3; ++a) { u[1 + a] = dm*Y[a]; u[4 + a] = dm*(c.v[a] - vm[a]); }
+    }
+  }, pa);
+  Real xc[kSpinNR][3], vc[kSpinNR][3];
+  for (int q = 0; q < kSpinNR; ++q) {
+    const Real *u = pa + q*kSpinA;
+    for (int a = 0; a < 3; ++a) {
+      xc[q][a] = xm[a] + (u[0] > 0.0 ? u[1 + a]/u[0] : 0.0);
+      vc[q][a] = vm[a] + (u[0] > 0.0 ? u[4 + a]/u[0] : 0.0);
+    }
+  }
+  // flatten for the device lambda
+  Real cc[kSpinNR*6];
+  for (int q = 0; q < kSpinNR; ++q) for (int a = 0; a < 3; ++a) {
+    cc[6*q + a] = xc[q][a]; cc[6*q + 3 + a] = vc[q][a];
+  }
+  Real pb[kSpinNR*kSpinB];
+  fixred::FixSum<kSpinNR*kSpinB>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kSpinNR*kSpinB; ++n) t[n] = 0.0;
+    TDECell c; A.Get(m, k, j, i, c);
+    if (!c.ok) return;
+    Real d2 = 0.0;
+    for (int a = 0; a < 3; ++a) d2 += (c.x[a] - xm[a])*(c.x[a] - xm[a]);
+    const bool in[kSpinNR] = {d2 < r2q[0], d2 < r2q[1], d2 < r2q[2], d2 < r2q[2] && c.rho > rthr};
+    const Real dm = c.D*c.dV;
+    for (int q = 0; q < kSpinNR; ++q) {
+      if (!in[q]) continue;
+      Real *u = t + q*kSpinB;
+      Real Y[3], Du[3], S[3], l[3];
+      for (int a = 0; a < 3; ++a) {
+        Y[a] = c.x[a] - cc[6*q + a]; Du[a] = dm*(c.v[a] - cc[6*q + 3 + a]); S[a] = c.S[a]*c.dV;
+      }
+      int n = 0;
+      u[n++] = dm;
+      for (int a = 0; a < 3; ++a) u[n++] = dm*Y[a];
+      Cross(Y, Du, l); for (int a = 0; a < 3; ++a) u[n++] = l[a];
+      Cross(Y, S, l); for (int a = 0; a < 3; ++a) u[n++] = l[a];
+      Sym2(u, n, dm, Y);
+    }
+  }, pb);
+  L.clear(); V.clear();
+  const char *rn[kSpinNR] = {"r1", "r2", "r3", "rho"};
+  const char *ax = "xyz";
+  const char *ij[6] = {"xx", "xy", "xz", "yy", "yz", "zz"};
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("xm_") + ax[a]); V.push_back(xm[a]); }
+  L.push_back("rho_m"); V.push_back(rmax);
+  for (int q = 0; q < kSpinNR; ++q) {
+    const std::string p = std::string(rn[q]) + "_";
+    const Real *u = pb + q*kSpinB;
+    for (int a = 0; a < 3; ++a) { L.push_back(p + "xc_" + ax[a]); V.push_back(xc[q][a]); }
+    L.push_back(p + "M"); V.push_back(u[0]);
+    for (int a = 0; a < 3; ++a) { L.push_back(p + "corr_DY_" + ax[a]); V.push_back(u[1 + a]); }
+    for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_D_" + ax[a]); V.push_back(u[4 + a]); }
+    for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_S_" + ax[a]); V.push_back(u[7 + a]); }
+    for (int a = 0; a < 6; ++a) { L.push_back(p + "I_" + ij[a]); V.push_back(u[10 + a]); }
+  }
+}
+
 void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vector<Real> &V,
                   Mesh *pm) {
   if (var == "tde_moments") {
@@ -562,10 +658,12 @@ void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vect
     TDETier1(L, V, pm);
   } else if (var == "tde_dmde") {
     TDEDmde(L, V, pm);
+  } else if (var == "tde_spin") {
+    TDESpin(L, V, pm);
   } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "file_type = red: unknown variable '" << var << "' (tde_moments, "
-              << "tde_tier1, tde_dmde)" << std::endl;
+              << "tde_tier1, tde_dmde, tde_spin)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
 }

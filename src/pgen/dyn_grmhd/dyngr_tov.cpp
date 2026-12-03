@@ -1100,6 +1100,11 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         while (hm < 3 && std::ldexp(1.0, -hm) > hf) ++hm;
         f = 1 << (k + hm);
       }
+      // test override (c333: a proj/tde binary rejects an <lts> block): <problem>
+      // amr_residence_fine_per_cycle = F, read only if present
+      if (pin->DoesParameterExist("problem", "amr_residence_fine_per_cycle")) {
+        f = pin->GetInteger("problem", "amr_residence_fine_per_cycle");
+      }
       tde_deb.fine_per_cycle = f;
     }
     tde_deb.dryrun        = pin->GetOrAddBoolean("problem", "amr_dryrun", false);

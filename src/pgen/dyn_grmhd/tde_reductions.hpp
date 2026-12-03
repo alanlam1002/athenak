@@ -9,7 +9,8 @@
 //!                the hole (H) and about the stellar centroid (C);
 //!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
 //!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota);
-//!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max).
+//!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max);
+//!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03).
 //! Off unless such an output block exists. Diagnostic only: everything here READS u0, w0,
 //! the ADM metric and the excision mask (no write to any solution array, no C2P, no
 //! exchange), so the solution is bitwise the same with the outputs on or off.
@@ -47,6 +48,7 @@
 #include <vector>
 
 #include "utils/fix_reduce.hpp"
+#include "utils/finite_diff.hpp"
 
 namespace {
 
@@ -59,6 +61,7 @@ struct TDERedParams {
   Real hist_rcut = 3.0, hist_dE = 0.677/(16.4*16.4);
   Real spin_r[3] = {1.0, 2.0, 4.0};   // tde_spin balls (M) about x_m
   Real spin_rhofrac = 1.0e-3;         // tde_spin density region: rho > f rho_max, |x-x_m| < 4 M
+  Real ham_rho = -1.0, ham_rexcl = 3.0;   // tde_ham: star rho cut (<0: 1e-3 rho_c), hole radius
 };
 TDERedParams tde_red;
 
@@ -163,6 +166,8 @@ void TDEReductionInit(ParameterInput *pin) {
   tde_red.spin_r[1] = pin->GetOrAddReal("problem", "red_spin_r2", 2.0);
   tde_red.spin_r[2] = pin->GetOrAddReal("problem", "red_spin_r3", 4.0);
   tde_red.spin_rhofrac = pin->GetOrAddReal("problem", "red_spin_rhofrac", 1.0e-3);
+  tde_red.ham_rho = pin->GetOrAddReal("problem", "red_ham_rho_min", 1.0e-3*tde_red.rhoc);
+  tde_red.ham_rexcl = pin->GetOrAddReal("problem", "red_ham_rexcl", 3.0);
   {
     const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.677);
     const Real rt = pin->GetOrAddReal("problem", "red_rt", 16.4);
@@ -650,6 +655,179 @@ void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   }
 }
 
+//------------------------------------------------------------------------------------------
+// tde_ham (user 2026-12-03, after magweb's 01562323 GrassHamiltonianDiag): the CFC Hamiltonian
+// constraint (gamma_ij = psi^4 delta_ij, K = 0) with three choices of the traceless curvature,
+// in the RESIDUAL form about the analytic trumpet (psi = psi0 + dpsi; the background satisfies
+// Delta psi0 = -Ahat0^2/(8 psi0^7), cfc.hpp:212's identity; only dpsi is finite-differenced,
+// so H is finite at the puncture):
+//   H = Delta_FD(psi - psi0) + 2 pi Utilde/psi + (Ahat^2 psi^-7 - Ahat0^2 psi0^-7)/8,
+//   Utilde = tau + D (densitized, as CFC builds it), Ahat_ij = psi^2 K_ij (flat indices),
+//   Ahat^2 = sum_ab Ahat_ab^2, Delta_FD the 7-point stencil (the multigrid operator's).
+//   X     : the solver's Ahat = psi^2 adm.vK_dd (= (LX) + its Ahat0 anchor; xCFC, no TT part);
+//   Lb    : kcfc, psi^6 (L beta')^flat_FD/(2 alpha) (beta' the stored shift; xidot drops out);
+//   Lb_bg : kcfc_bg (the production tau_source_K): Lb with the background's (L beta0)_FD replaced
+//           by its identity 2 alpha0 psi0^-6 Ahat0 (dyn_grmhd_killing.cpp:1386-1406).
+//   H_bg  : Delta_FD psi0 + Ahat0^2 psi0^-7/8, the background's own discretisation residual
+//           (a check of the residual form; reported where r_BH >= red_ham_rexcl).
+// psi, alpha, beta, Ahat_X are the metric assembled at this time level (with solve_interval > 1
+// the extrapolated solve), Utilde the current state, so H_X also carries the solve's lag.
+// Regions (excised cells never): star = rho >= red_ham_rho_min (default 1e-3 rho_c); far =
+// r_BH >= red_ham_rexcl (default 3 M); all. Per region: V and sum dV of H_X^2, H_Lb^2, H_Lbbg^2,
+// (2 pi Utilde/psi)^2, |Ahat_Lb - Ahat_X|^2, |Ahat_Lbbg - Ahat_X|^2, |Ahat_X|^2, |Ahat_Lbbg|^2;
+// written as L2 = sqrt(sum/V); plus max|H_X|, max|H_Lbbg| in star and far, and L2(H_bg) far.
+constexpr int kHamR = 3, kHamQ = 9, kHamN = kHamR*kHamQ + 1;
+
+struct TDEHamAccess {
+  DvceArray5D<Real> u0, w0, psi0, ap0;
+  AthenaTensor<Real, TensorSymm::NONE, 3, 0> alpha, psi4;
+  AthenaTensor<Real, TensorSymm::NONE, 3, 1> beta_u, beta0;
+  AthenaTensor<Real, TensorSymm::SYM2, 3, 2> vK, a0d;
+  DvceArray4D<bool> exc;
+  bool use_exc = false;
+  DualArray1D<RegionSize> size;
+  int is, js, ks, nx1, nx2, nx3;
+  Real xb[3], rho_s, r2ex;
+  // out: [0..8] the per-cell quantities (H_X, H_Lb, H_Lbbg, mat, dAL2, dAB2, aX2, aB2, H_bg),
+  // flags: bit 0 ok (not excised), bit 1 star, bit 2 far
+  template <int NG>
+  KOKKOS_INLINE_FUNCTION int Get(const int m, const int k, const int j, const int i,
+                                 Real *q) const {
+    const auto &sz = size.d_view(m);
+    const Real idx[3] = {1.0/sz.dx1, 1.0/sz.dx2, 1.0/sz.dx3};
+    if (use_exc && exc(m, k, j, i)) return 0;
+    auto ps = [&](int kk, int jj, int ii) { return Kokkos::pow(psi4(m, kk, jj, ii), 0.25); };
+    auto dp = [&](int kk, int jj, int ii) { return ps(kk, jj, ii) - psi0(m, 0, kk, jj, ii); };
+    auto p0 = [&](int kk, int jj, int ii) { return psi0(m, 0, kk, jj, ii); };
+    const Real psi = ps(k, j, i), pz = p0(k, j, i);
+    const Real d0 = psi - pz;
+    const Real lap = (dp(k, j, i+1) + dp(k, j, i-1) - 2.0*d0)*idx[0]*idx[0]
+                   + (dp(k, j+1, i) + dp(k, j-1, i) - 2.0*d0)*idx[1]*idx[1]
+                   + (dp(k+1, j, i) + dp(k-1, j, i) - 2.0*d0)*idx[2]*idx[2];
+    const Real lap0 = (p0(k, j, i+1) + p0(k, j, i-1) - 2.0*pz)*idx[0]*idx[0]
+                    + (p0(k, j+1, i) + p0(k, j-1, i) - 2.0*pz)*idx[1]*idx[1]
+                    + (p0(k+1, j, i) + p0(k-1, j, i) - 2.0*pz)*idx[2]*idx[2];
+    const Real mat = 2.0*M_PI*(u0(m, IEN, k, j, i) + u0(m, IDN, k, j, i))/psi;
+    const Real p2 = psi*psi, p6 = p2*p2*p2, ip7 = 1.0/(p6*psi);
+    const Real ip0_7 = 1.0/(pz*pz*pz*pz*pz*pz*pz);
+    const Real al = alpha(m, k, j, i), ia2 = 0.5/al;
+    const Real ap6z = ap0(m, 0, k, j, i)/(pz*pz*pz*pz*pz*pz*pz);   // alpha0 psi0^-6
+    Real db[3][3], db0[3][3];
+    for (int a = 0; a < 3; ++a) {
+      for (int c = 0; c < 3; ++c) {
+        db[a][c] = Dx<NG>(a, idx, beta_u, m, c, k, j, i);   // d_a beta^c
+        db0[a][c] = Dx<NG>(a, idx, beta0, m, c, k, j, i);
+      }
+    }
+    const Real dv = db[0][0] + db[1][1] + db[2][2], dv0 = db0[0][0] + db0[1][1] + db0[2][2];
+    Real aX2 = 0.0, aL2 = 0.0, aB2 = 0.0, dAL = 0.0, dAB = 0.0, a02 = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        const Real lb = db[a][b] + db[b][a] - ((a == b) ? 2.0/3.0*dv : 0.0);
+        const Real lb0 = db0[a][b] + db0[b][a] - ((a == b) ? 2.0/3.0*dv0 : 0.0);
+        const Real A0 = a0d(m, a, b, k, j, i);
+        const Real aX = p2*vK(m, a, b, k, j, i);
+        const Real aL = p6*lb*ia2;
+        const Real aB = p6*(lb - (lb0 - 2.0*ap6z*A0))*ia2;
+        aX2 += aX*aX; aL2 += aL*aL; aB2 += aB*aB; a02 += A0*A0;
+        dAL += (aL - aX)*(aL - aX); dAB += (aB - aX)*(aB - aX);
+      }
+    }
+    const Real bgt = 0.125*a02*ip0_7;
+    q[0] = lap + mat + 0.125*aX2*ip7 - bgt;
+    q[1] = lap + mat + 0.125*aL2*ip7 - bgt;
+    q[2] = lap + mat + 0.125*aB2*ip7 - bgt;
+    q[3] = mat; q[4] = dAL; q[5] = dAB; q[6] = aX2; q[7] = aB2;
+    q[8] = lap0 + bgt;
+    const Real x = CellCenterX(i - is, nx1, sz.x1min, sz.x1max) - xb[0];
+    const Real y = CellCenterX(j - js, nx2, sz.x2min, sz.x2max) - xb[1];
+    const Real z = CellCenterX(k - ks, nx3, sz.x3min, sz.x3max) - xb[2];
+    int fl = 1;
+    if (w0(m, IDN, k, j, i) >= rho_s) fl |= 2;
+    if (x*x + y*y + z*z >= r2ex) fl |= 4;
+    return fl;
+  }
+};
+
+template <int NG>
+void TDEHamImpl(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  cfc::CFC *pc = pmbp->pcfc;
+  TDEHamAccess H;
+  H.u0 = pmbp->pmhd->u0; H.w0 = pmbp->pmhd->w0;
+  H.psi0 = pc->u_psi0; H.ap0 = pc->u_alpha0_psi0;
+  H.alpha = pmbp->padm->adm.alpha; H.psi4 = pmbp->padm->adm.psi4;
+  H.beta_u = pmbp->padm->adm.beta_u; H.beta0 = pc->beta0_u;
+  H.vK = pmbp->padm->adm.vK_dd; H.a0d = pc->a0_dd;
+  H.use_exc = pmbp->pcoord->coord_data.bh_excise;
+  H.exc = pmbp->pcoord->excision_floor;
+  H.size = pmbp->pmb->mb_size;
+  auto &indcs = pm->mb_indcs;
+  H.is = indcs.is; H.js = indcs.js; H.ks = indcs.ks;
+  H.nx1 = indcs.nx1; H.nx2 = indcs.nx2; H.nx3 = indcs.nx3;
+  pc->BHPosition(pm->time, H.xb);
+  H.rho_s = tde_red.ham_rho; H.r2ex = tde_red.ham_rexcl*tde_red.ham_rexcl;
+  Real s[kHamN];
+  fixred::FixSum<kHamN>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kHamN; ++n) t[n] = 0.0;
+    Real q[9];
+    const int fl = H.template Get<NG>(m, k, j, i, q);
+    if (!(fl & 1)) return;
+    const auto &sz = H.size.d_view(m);
+    const Real dV = sz.dx1*sz.dx2*sz.dx3;
+    const Real v[kHamQ] = {dV, q[0]*q[0]*dV, q[1]*q[1]*dV, q[2]*q[2]*dV, q[3]*q[3]*dV,
+                           q[4]*dV, q[5]*dV, q[6]*dV, q[7]*dV};
+    const bool in[kHamR] = {(fl & 2) != 0, (fl & 4) != 0, true};
+    for (int r = 0; r < kHamR; ++r) {
+      if (!in[r]) continue;
+      for (int n = 0; n < kHamQ; ++n) t[r*kHamQ + n] = v[n];
+    }
+    if (fl & 4) t[kHamR*kHamQ] = q[8]*q[8]*dV;
+  }, s);
+  // maxima: |H_X|, |H_Lbbg| over star and far
+  Real mx[4];
+  int64_t key;
+  const int qi[2] = {0, 2}, rb[2] = {2, 4};
+  for (int a = 0; a < 2; ++a) {
+    for (int b = 0; b < 2; ++b) {
+      const int qq = qi[a], rr = rb[b];
+      fixred::ArgMax(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        Real q[9];
+        const int fl = H.template Get<NG>(m, k, j, i, q);
+        return ((fl & 1) && (fl & rr)) ? Kokkos::fabs(q[qq])
+                                       : -Kokkos::Experimental::infinity<Real>::value;
+      }, mx[2*a + b], key);
+    }
+  }
+  const char *rn[kHamR] = {"star", "far", "all"};
+  const char *qn[kHamQ] = {"V", "HX", "HLb", "HLbbg", "matter", "dAhat_Lb", "dAhat_Lbbg",
+                           "AhatX", "AhatLbbg"};
+  for (int r = 0; r < kHamR; ++r) {
+    const Real vol = s[r*kHamQ];
+    for (int n = 0; n < kHamQ; ++n) {
+      L.push_back(std::string(n == 0 ? "" : "L2_") + qn[n] + "_" + rn[r]);
+      V.push_back(n == 0 ? vol : (vol > 0.0 ? std::sqrt(s[r*kHamQ + n]/vol) : 0.0));
+    }
+  }
+  L.push_back("L2_Hbg_far");
+  V.push_back(s[kHamQ] > 0.0 ? std::sqrt(s[kHamR*kHamQ]/s[kHamQ]) : 0.0);
+  const char *mn[4] = {"max_HX_star", "max_HX_far", "max_HLbbg_star", "max_HLbbg_far"};
+  for (int a = 0; a < 4; ++a) { L.push_back(mn[a]); V.push_back(mx[a] > 0.0 ? mx[a] : 0.0); }
+  L.push_back("cfc_solve_interval");
+  V.push_back(static_cast<Real>(pc->cfc_solve_interval_));
+}
+
+void TDEHam(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  L.clear(); V.clear();
+  if (pm->pmb_pack->pcfc == nullptr) return;
+  switch (pm->mb_indcs.ng) {   // the FD order of the shift derivatives = the ghost width
+    case 2: TDEHamImpl<2>(L, V, pm); break;
+    case 3: TDEHamImpl<3>(L, V, pm); break;
+    case 4: TDEHamImpl<4>(L, V, pm); break;
+    default: break;
+  }
+}
+
 void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vector<Real> &V,
                   Mesh *pm) {
   if (var == "tde_moments") {
@@ -660,10 +838,12 @@ void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vect
     TDEDmde(L, V, pm);
   } else if (var == "tde_spin") {
     TDESpin(L, V, pm);
+  } else if (var == "tde_ham") {
+    TDEHam(L, V, pm);
   } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "file_type = red: unknown variable '" << var << "' (tde_moments, "
-              << "tde_tier1, tde_dmde, tde_spin)" << std::endl;
+              << "tde_tier1, tde_dmde, tde_spin, tde_ham)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
 }

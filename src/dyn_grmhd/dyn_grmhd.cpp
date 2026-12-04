@@ -8,6 +8,7 @@
 //! list
 
 #include <math.h>
+#include <cstdio>
 
 #include <iostream>
 #include <string>
@@ -37,6 +38,109 @@
 #include "eos/primitive-solver/reset_floor.hpp"
 
 void CfcOptStateChecksum(Mesh *pm, int stage);   // cfc_opt diagnostic (driver.cpp), global
+extern int cfcopt_c2p_replay;   // <time> c2p_replay (driver.cpp), default 0 = off
+
+namespace {
+// magweb C-111 diagnostic: compare a replayed con2prim result with the reference result,
+// bit for bit, per MeshBlock. Counts differing cells of w0, temperature and u0 (interior
+// and ghost) and the flat index of the first differing w0 / temperature cell.
+struct C2PReplayStats {
+  long calls = 0, reps = 0, bad_reps = 0, bad_cells = 0;
+};
+C2PReplayStats c2pr_stats;
+
+// returns the number of differing cells over all fields; prints one line per differing block
+long C2PReplayCompare(Mesh *pm, int stage, int rep, const DvceArray5D<Real> &w,
+                      const DvceArray5D<Real> &wr, const DvceArray5D<Real> &t,
+                      const DvceArray5D<Real> &tr, const DvceArray5D<Real> &u,
+                      const DvceArray5D<Real> &ur) {
+  const int nmb = pm->pmb_pack->nmb_thispack;
+  auto &id = pm->mb_indcs;
+  const int is = id.is, ie = id.ie, js = id.js, je = id.je, ks = id.ks, ke = id.ke;
+  const int nk = w.extent_int(2), nj = w.extent_int(3), ni = w.extent_int(4);
+  const int ncc = nk*nj*ni;
+  const int nvw = w.extent_int(1), nvt = t.extent_int(1), nvu = u.extent_int(1);
+  // res: 0 w0 int, 1 w0 ghost, 2 temp int, 3 temp ghost, 4 u0 int, 5 u0 ghost,
+  //      6 first w0 flat idx, 7 first temp flat idx (ncc*nv if none)
+  DvceArray2D<int> res("c2pr_res", nmb, 8);
+  Kokkos::parallel_for("c2pr_cmp", Kokkos::TeamPolicy<>(DevExeSpace(), nmb, Kokkos::AUTO),
+  KOKKOS_LAMBDA(const TeamMember_t &tm) {
+    const int m = tm.league_rank();
+    int c[6] = {0, 0, 0, 0, 0, 0};
+    int fw = nvw*ncc, ft = nvt*ncc;
+    auto cnt = [&](const DvceArray5D<Real> &a, const DvceArray5D<Real> &b, int nv,
+                   int &ci, int &cg, int &first) {
+      int si = 0, sg = 0, fm = nv*ncc;
+      Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, nv*ncc),
+      [&](const int idx, int &acc) {
+        int q = idx;
+        const int i = q%ni; q /= ni; const int j = q%nj; q /= nj; const int k = q%nk;
+        const int v = q/nk;
+        const bool in = (i >= is && i <= ie && j >= js && j <= je && k >= ks && k <= ke);
+        const bool d = Kokkos::bit_cast<uint64_t>(a(m, v, k, j, i)) !=
+                       Kokkos::bit_cast<uint64_t>(b(m, v, k, j, i));
+        acc += (d && in) ? 1 : 0;
+      }, si);
+      Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, nv*ncc),
+      [&](const int idx, int &acc) {
+        int q = idx;
+        const int i = q%ni; q /= ni; const int j = q%nj; q /= nj; const int k = q%nk;
+        const int v = q/nk;
+        const bool in = (i >= is && i <= ie && j >= js && j <= je && k >= ks && k <= ke);
+        const bool d = Kokkos::bit_cast<uint64_t>(a(m, v, k, j, i)) !=
+                       Kokkos::bit_cast<uint64_t>(b(m, v, k, j, i));
+        acc += (d && !in) ? 1 : 0;
+      }, sg);
+      Kokkos::parallel_reduce(Kokkos::TeamThreadRange(tm, nv*ncc),
+      [&](const int idx, int &acc) {
+        int q = idx;
+        const int i = q%ni; q /= ni; const int j = q%nj; q /= nj; const int k = q%nk;
+        const int v = q/nk;
+        const bool d = Kokkos::bit_cast<uint64_t>(a(m, v, k, j, i)) !=
+                       Kokkos::bit_cast<uint64_t>(b(m, v, k, j, i));
+        if (d && idx < acc) acc = idx;
+      }, Kokkos::Min<int>(fm));
+      ci = si; cg = sg; first = fm;
+    };
+    cnt(w, wr, nvw, c[0], c[1], fw);
+    cnt(t, tr, nvt, c[2], c[3], ft);
+    int fu = 0;
+    cnt(u, ur, nvu, c[4], c[5], fu);
+    Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+      for (int n = 0; n < 6; ++n) res(m, n) = c[n];
+      res(m, 6) = fw; res(m, 7) = ft;
+    });
+  });
+  auto h = Kokkos::create_mirror_view_and_copy(HostMemSpace(), res);
+  long tot = 0;
+  for (int m = 0; m < nmb; ++m) {
+    long nb = 0;
+    for (int n = 0; n < 6; ++n) nb += h(m, n);
+    if (nb == 0) continue;
+    tot += nb;
+    std::string first = "";
+    if (h(m, 6) < nvw*ncc) {
+      int q = h(m, 6);
+      const int i = q%ni; q /= ni; const int j = q%nj; q /= nj; const int k = q%nk;
+      const int v = q/nk;
+      auto a = Kokkos::create_mirror_view_and_copy(HostMemSpace(),
+                                                   Kokkos::subview(w, m, v, k, j, i));
+      auto b = Kokkos::create_mirror_view_and_copy(HostMemSpace(),
+                                                   Kokkos::subview(wr, m, v, k, j, i));
+      char buf[256];
+      std::snprintf(buf, sizeof(buf), " first w0 v%d (k%d j%d i%d) ref %.17g new %.17g",
+                    v, k, j, i, b(), a());
+      first = buf;
+    }
+    std::printf("C2PREPLAY rank %d cycle %d stage %d rep %d gid %d: w0 %d/%d temp %d/%d "
+                "u0 %d/%d (interior/ghost)%s\n", global_variable::my_rank, pm->ncycle,
+                stage, rep, pm->pmb_pack->gids + m, h(m, 0), h(m, 1), h(m, 2), h(m, 3),
+                h(m, 4), h(m, 5), first.c_str());
+  }
+  if (tot > 0) std::fflush(stdout);
+  return tot;
+}
+}  // namespace
 
 namespace dyngr {
 
@@ -377,8 +481,53 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
   int n1m1 = indcs.nx1 + 2*ng - 1;
   int n2m1 = (indcs.nx2 > 1)? (indcs.nx2 + 2*ng - 1) : 0;
   int n3m1 = (indcs.nx3 > 1)? (indcs.nx3 + 2*ng - 1) : 0;
-  eos.ConsToPrim(pmy_pack->pmhd->u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
-                 pmy_pack->pmhd->w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
+  // magweb C-111 replay diagnostic (<time> c2p_replay = N, default 0 = off): keep the
+  // con2prim input u0, run con2prim N more times on the same inputs, compare each result
+  // bit for bit with the first, then restore the first result (evolution unchanged).
+  const int nrep = ::cfcopt_c2p_replay;
+  auto &u0 = pmy_pack->pmhd->u0;
+  auto &w0 = pmy_pack->pmhd->w0;
+  DvceArray5D<Real> u_in, u_ref, w_ref, t_ref;
+  if (nrep > 0) {
+    u_in = DvceArray5D<Real>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "c2pr_uin"),
+                             u0.extent(0), u0.extent(1), u0.extent(2), u0.extent(3),
+                             u0.extent(4));
+    Kokkos::deep_copy(u_in, u0);
+  }
+  eos.ConsToPrim(u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
+                 w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
+  if (nrep > 0) {
+    auto mk = [](const DvceArray5D<Real> &a, const char *nm) {
+      DvceArray5D<Real> b(Kokkos::view_alloc(Kokkos::WithoutInitializing, nm),
+                          a.extent(0), a.extent(1), a.extent(2), a.extent(3), a.extent(4));
+      Kokkos::deep_copy(b, a);
+      return b;
+    };
+    u_ref = mk(u0, "c2pr_uref");
+    w_ref = mk(w0, "c2pr_wref");
+    t_ref = mk(temperature, "c2pr_tref");
+    long bad = 0;
+    for (int r = 1; r <= nrep; ++r) {
+      Kokkos::deep_copy(u0, u_in);
+      eos.ConsToPrim(u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
+                     w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
+      long nb = C2PReplayCompare(pmy_pack->pmesh, stage, r, w0, w_ref, temperature, t_ref,
+                                 u0, u_ref);
+      c2pr_stats.reps++;
+      if (nb > 0) {c2pr_stats.bad_reps++; c2pr_stats.bad_cells += nb; bad += nb;}
+    }
+    Kokkos::deep_copy(u0, u_ref);
+    Kokkos::deep_copy(w0, w_ref);
+    Kokkos::deep_copy(temperature, t_ref);
+    c2pr_stats.calls++;
+    if (stage == 1 && pmy_pack->pmesh->ncycle % 25 == 0) {
+      std::printf("C2PREPLAY_SUM rank %d cycle %d calls %ld reps %ld bad_reps %ld "
+                  "bad_cells %ld\n", global_variable::my_rank, pmy_pack->pmesh->ncycle,
+                  c2pr_stats.calls, c2pr_stats.reps, c2pr_stats.bad_reps,
+                  c2pr_stats.bad_cells);
+      std::fflush(stdout);
+    }
+  }
   ::CfcOptStateChecksum(pmy_pack->pmesh, 100 + stage);   // right after con2prim, stage 100+s
   return TaskStatus::complete;
 }

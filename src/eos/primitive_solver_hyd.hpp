@@ -41,6 +41,8 @@
 #include "coordinates/coordinates.hpp"
 #include "coordinates/cell_locations.hpp"
 
+extern int cfcopt_c2p_variant;   // <time> c2p_variant (driver.cpp), magweb C-113, default 0
+
 template<class EOSPolicy, class ErrorPolicy>
 class PrimitiveSolverHydro {
  protected:
@@ -310,6 +312,17 @@ class PrimitiveSolverHydro {
                   DvceArray5D<Real> &temperature,
                   const int il, const int iu, const int jl, const int ju,
                   const int kl, const int ku, bool floors_only=false) {
+    if (::cfcopt_c2p_variant > 0) {   // magweb C-113 diagnostic (default 0 = original path)
+      const int cv = ::cfcopt_c2p_variant;
+      if (cv == 1 || cv == 3) {
+        ConsToPrimV<true>(cons, bfc, bcc0, prim, temperature, il, iu, jl, ju, kl, ku,
+                          floors_only, cv == 3);
+      } else {
+        ConsToPrimV<false>(cons, bfc, bcc0, prim, temperature, il, iu, jl, ju, kl, ku,
+                           floors_only, true);
+      }
+      return;
+    }
     int &nhyd = pmy_pack->pmhd->nmhd;
     int &nscal = pmy_pack->pmhd->nscalars;
     int &nmb = pmy_pack->nmb_thispack;
@@ -570,6 +583,525 @@ class PrimitiveSolverHydro {
     }
     Kokkos::parallel_reduce("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
                             c2p_fn_, Kokkos::Sum<int>(count_errs));
+
+    if (floors_only) {
+      ps.GetEOSMutable().SetPrimitiveFloorFailure(prim_failure);
+      ps.GetEOSMutable().SetConservedFloorFailure(cons_failure);
+    } else {
+      nerrs += count_errs;
+    }
+  }
+
+  // magweb C-113 diagnostic: con2prim launch variants (<time> c2p_variant):
+  //   kSmall: the functor holds a pointer to a device copy of the solver and only the ADM views it
+  //           reads (sizeof < 1800 B -> Kokkos-SYCL direct launch); use_for: parallel_for + atomic
+  //           error count instead of parallel_reduce. Arithmetic per cell is unchanged.
+  template<bool kSmall>
+  void ConsToPrimV(DvceArray5D<Real> &cons, const DvceFaceFld4D<Real> &bfc,
+                  DvceArray5D<Real> &bcc0, DvceArray5D<Real> &prim,
+                  DvceArray5D<Real> &temperature,
+                  const int il, const int iu, const int jl, const int ju,
+                  const int kl, const int ku, bool floors_only, bool use_for) {
+    int &nhyd = pmy_pack->pmhd->nmhd;
+    int &nscal = pmy_pack->pmhd->nscalars;
+    int &nmb = pmy_pack->nmb_thispack;
+    auto &fofc_ = pmy_pack->pmhd->fofc;
+
+    // Some problem-specific parameters
+    auto &excise = pmy_pack->pcoord->coord_data.bh_excise;
+    auto &smoothing = pmy_pack->pcoord->coord_data.smooth_excision;
+    auto &excision_floor_ = pmy_pack->pcoord->excision_floor;
+    auto &excision_flux_ = pmy_pack->pcoord->excision_flux;
+    auto &dexcise_ = pmy_pack->pcoord->coord_data.dexcise;
+    auto &texcise_ = pmy_pack->pcoord->coord_data.texcise;
+
+    auto &adm  = pmy_pack->padm->adm;
+    auto &eos_ = ps.GetEOS();
+    auto &ps_  = ps;
+
+    auto &indcs = pmy_pack->pmesh->mb_indcs;
+    int &is = indcs.is;
+    int &js = indcs.js;
+    int &ks = indcs.ks;
+    auto &size = pmy_pack->pmb->mb_size;
+
+    const int ni = (iu - il + 1);
+    const int nji = (ju - jl + 1)*ni;
+    const int nkji = (ku - kl + 1)*nji;
+    const int nmkji = nmb*nkji;
+
+    const int rank = global_variable::my_rank;
+    const int nerrs_ = nerrs;
+    const int errcap_ = errcap;
+
+    Real mb = eos_.GetBaryonMass();
+
+    // FIXME: This only works for a flooring policy that has these functions!
+    bool prim_failure=false, cons_failure=false;
+    if (floors_only) {
+      prim_failure = ps.GetEOSMutable().IsPrimitiveFlooringFailure();
+      cons_failure = ps.GetEOSMutable().IsConservedFlooringFailure();
+      ps.GetEOSMutable().SetPrimitiveFloorFailure(true);
+      ps.GetEOSMutable().SetConservedFloorFailure(true);
+    }
+
+    // FIXME(JMF): We can short-circuit the primitive solve if FOFC is already enabled
+    // due to a maximum principle violation.
+    int count_errs=0;
+    using PSType = std::remove_reference_t<decltype(ps)>;
+    DvceArray1D<char> psbuf_;
+    const PSType *psp_ = nullptr;
+    if constexpr (kSmall) {
+      psbuf_ = DvceArray1D<char>(Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                                 std::string("c2p_psbuf")), sizeof(PSType));
+      Kokkos::View<const char*, HostMemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+          pshost_(reinterpret_cast<const char*>(&ps), sizeof(PSType));
+      Kokkos::deep_copy(psbuf_, pshost_);
+      psp_ = reinterpret_cast<const PSType*>(psbuf_.data());
+    }
+    auto adm_g_dd = adm.g_dd;
+    auto adm_alpha = adm.alpha;
+    auto adm_beta_u = adm.beta_u;
+    auto adm_psi4 = adm.psi4;
+    auto adm_vK_dd = adm.vK_dd;
+    auto size_d = size.d_view;
+    auto launch_ = [&](const auto &c2p_fn_) {
+      static bool printed_[2] = {false, false};
+      if (!printed_[use_for ? 1 : 0] && global_variable::my_rank == 0) {
+        std::cout << "CFCOPT c2p variant small=" << kSmall << " for=" << use_for
+                  << " functor bytes " << sizeof(c2p_fn_) << std::endl;
+        printed_[use_for ? 1 : 0] = true;
+      }
+      if (use_for) {
+        DvceArray1D<int> cnt_("c2p_errs", 1);
+        auto c2p_for_ = KOKKOS_LAMBDA(const int idx) {
+          int s = 0;
+          c2p_fn_(idx, s);
+          if (s) Kokkos::atomic_add(&cnt_(0), s);
+        };
+        Kokkos::parallel_for("pshyd_c2p_for", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+                             c2p_for_);
+        auto h_ = Kokkos::create_mirror_view_and_copy(HostMemSpace(), cnt_);
+        count_errs = h_(0);
+      } else {
+        Kokkos::parallel_reduce("pshyd_c2p_v", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+                                c2p_fn_, Kokkos::Sum<int>(count_errs));
+      }
+    };
+    if constexpr (kSmall) {
+    auto c2p_fn_ = KOKKOS_LAMBDA(const int &idx, int &sumerrs) {
+      int m = (idx)/nkji;
+      int k = (idx - m*nkji)/nji;
+      int j = (idx - m*nkji - k*nji)/ni;
+      int i = (idx - m*nkji - k*nji - j*ni) + il;
+      j += jl;
+      k += kl;
+
+      // Add in a short circuit where FOFC is guaranteed.
+      if (floors_only && fofc_(m, k, j, i)) {
+        return;
+      }
+      if (floors_only && excise) {
+        if (excision_flux_(m,k,j,i)) {
+          return;
+        }
+      }
+
+      // Extract the metric
+      Real g3d[NSPMETRIC], g3u[NSPMETRIC], detg, sdetg;
+      g3d[S11] = adm_g_dd(m, 0, 0, k, j, i);
+      g3d[S12] = adm_g_dd(m, 0, 1, k, j, i);
+      g3d[S13] = adm_g_dd(m, 0, 2, k, j, i);
+      g3d[S22] = adm_g_dd(m, 1, 1, k, j, i);
+      g3d[S23] = adm_g_dd(m, 1, 2, k, j, i);
+      g3d[S33] = adm_g_dd(m, 2, 2, k, j, i);
+      detg = Primitive::GetDeterminant(g3d);
+      sdetg = sqrt(detg);
+      Real isdetg = 1.0/sdetg;
+      adm::SpatialInv(1.0/detg,
+                  g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33],
+                 &g3u[S11], &g3u[S12], &g3u[S13], &g3u[S22], &g3u[S23], &g3u[S33]);
+
+      // Extract the conserved variables
+      Real cons_pt[NCONS], cons_pt_old[NCONS], prim_pt[NPRIM];
+      cons_pt[CDN] = cons_pt_old[CDN] = cons(m, IDN, k, j, i)*isdetg;
+      cons_pt[CSX] = cons_pt_old[CSX] = cons(m, IM1, k, j, i)*isdetg;
+      cons_pt[CSY] = cons_pt_old[CSY] = cons(m, IM2, k, j, i)*isdetg;
+      cons_pt[CSZ] = cons_pt_old[CSZ] = cons(m, IM3, k, j, i)*isdetg;
+      cons_pt[CTA] = cons_pt_old[CTA] = cons(m, IEN, k, j, i)*isdetg;
+      for (int n = 0; n < nscal; n++) {
+        cons_pt[CYD + n] = cons_pt_old[CYD + n] = cons(m, nhyd + n, k, j, i)*isdetg;
+      }
+      // If we're only testing the floors, we can use the CC fields.
+      Real b3u[NMAG];
+      if (floors_only) {
+        b3u[IBX] = bcc0(m, IBX, k, j, i)*isdetg;
+        b3u[IBY] = bcc0(m, IBY, k, j, i)*isdetg;
+        b3u[IBZ] = bcc0(m, IBZ, k, j, i)*isdetg;
+      } else {
+        // Otherwise we don't have the correct CC fields yet, so use
+        // the FC fields.
+        bcc0(m, IBX, k, j, i) = 0.5*(bfc.x1f(m,k,j,i) + bfc.x1f(m,k,j,i+1));
+        bcc0(m, IBY, k, j, i) = 0.5*(bfc.x2f(m,k,j,i) + bfc.x2f(m,k,j+1,i));
+        bcc0(m, IBZ, k, j, i) = 0.5*(bfc.x3f(m,k,j,i) + bfc.x3f(m,k+1,j,i));
+        b3u[IBX] = bcc0(m, IBX, k, j, i)*isdetg;
+        b3u[IBY] = bcc0(m, IBY, k, j, i)*isdetg;
+        b3u[IBZ] = bcc0(m, IBZ, k, j, i)*isdetg;
+      }
+
+      // If we're in an excised region, set the primitives to some default value.
+      Primitive::SolverResult result;
+      if (excise) {
+        // If smooth excision is enabled, do C2P everywhere.
+        if (smoothing) {
+          result = psp_->ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+        } else {
+          if (excision_floor_(m,k,j,i)) {
+            prim_pt[PRH] = dexcise_/mb;
+            prim_pt[PVX] = 0.0;
+            prim_pt[PVY] = 0.0;
+            prim_pt[PVZ] = 0.0;
+            for (int n = 0; n < nscal; n++) {
+              // FIXME: Particle abundances should probably be set to a
+              // default inside an excised region.
+              prim_pt[PYF + n] = cons_pt[CYD]/cons_pt[CDN];
+            }
+            prim_pt[PPR] = psp_->GetEOS().GetPressure(prim_pt[PRH], texcise_, &prim_pt[PYF]);
+            prim_pt[PTM] = texcise_;
+            result.error = Primitive::Error::SUCCESS;
+            result.iterations = 0;
+            result.cons_floor = false;
+            result.prim_floor = false;
+            result.cons_adjusted = true;
+            psp_->PrimToCon(prim_pt, cons_pt, b3u, g3d);
+          } else {
+            result = psp_->ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+          }
+        }
+      } else {
+        result = psp_->ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+      }
+
+      if (result.error != Primitive::Error::SUCCESS && floors_only) {
+        fofc_(m,k,j,i) = true;
+      } else if (!floors_only) {
+        if (result.error != Primitive::Error::SUCCESS && (nerrs_ + sumerrs < errcap_)) {
+          sumerrs++;
+          // Find out where the point went bad and report a bunch of information about it.
+          Real &x1min = size_d(m).x1min;
+          Real &x1max = size_d(m).x1max;
+          Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
+
+          Real &x2min = size_d(m).x2min;
+          Real &x2max = size_d(m).x2max;
+          Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
+
+          Real &x3min = size_d(m).x3min;
+          Real &x3max = size_d(m).x3max;
+          Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
+
+          Kokkos::printf("An error occurred during the primitive solve: %s\n"
+                 "  Location: (%d, %d, %d, %d)\n"
+                 "            (%.17g, %.17g, %.17g)\n"
+                 "  Conserved vars: \n"
+                 "    D   = %.17g\n"
+                 "    Sx  = %.17g\n"
+                 "    Sy  = %.17g\n"
+                 "    Sz  = %.17g\n"
+                 "    tau = %.17g\n"
+                 "    Dye = %.17g\n"
+                 "    Bx  = %.17g\n"
+                 "    By  = %.17g\n"
+                 "    Bz  = %.17g\n"
+                 "  Metric vars: \n"
+                 "    detg = %.17g\n"
+                 "    g_dd = {%.17g, %.17g, %.17g, %.17g, %.17g, %.17g}\n"
+                 "    alp  = %.17g\n"
+                 "    beta = {%.17g, %.17g, %.17g}\n"
+                 "    psi4 = %.17g\n"
+                 "    K_dd = {%.17g, %.17g, %.17g, %.17g, %.17g, %.17g}\n",
+                 ErrorToString(result.error),
+                 m, k, j, i,
+                 x1v, x2v, x3v,
+                 cons_pt_old[CDN], cons_pt_old[CSX], cons_pt_old[CSY], cons_pt_old[CSZ],
+                 cons_pt_old[CTA], cons_pt_old[CYD], b3u[IBX], b3u[IBY], b3u[IBZ], detg,
+                 g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33],
+                 adm_alpha(m, k, j, i),
+                 adm_beta_u(m, 0, k, j, i),
+                 adm_beta_u(m, 1, k, j, i), adm_beta_u(m, 2, k, j, i),
+                 adm_psi4(m, k, j, i),
+                 adm_vK_dd(m, 0, 0, k, j, i), adm_vK_dd(m, 0, 1, k, j, i),
+                 adm_vK_dd(m, 0, 2, k, j, i),
+                 adm_vK_dd(m, 1, 1, k, j, i), adm_vK_dd(m, 1, 2, k, j, i),
+                 adm_vK_dd(m, 2, 2, k, j, i));
+          if (nerrs_ + sumerrs == errcap_) {
+            Kokkos::printf("%d C2P errors have been detected on rank %d."
+                   "All future C2P errors\n"
+                   "on this rank will be suppressed. Fix your code!\n",
+                   nerrs_ + sumerrs,rank);
+          }
+        }
+        // Regardless of failure, we need to copy the primitives.
+        prim(m, IDN, k, j, i) = prim_pt[PRH]*mb;
+        prim(m, IVX, k, j, i) = prim_pt[PVX];
+        prim(m, IVY, k, j, i) = prim_pt[PVY];
+        prim(m, IVZ, k, j, i) = prim_pt[PVZ];
+        prim(m, IPR, k, j, i) = prim_pt[PPR];
+        for (int n = 0; n < nscal; n++) {
+          prim(m, nhyd + n, k, j, i) = prim_pt[PYF + n];
+        }
+
+        temperature(m,0,k,j,i) = prim_pt[PTM];
+
+        // If the conservative variables were floored or adjusted for consistency,
+        // we need to copy the conserved variables, too.
+        if (result.cons_floor || result.cons_adjusted) {
+          /*if (fabs((cons_pt[CDN] - cons_pt_old[CDN])/cons_pt_old[CDN]) > 1e-12) {
+            Real &x1min = size_d(m).x1min;
+            Real &x1max = size_d(m).x1max;
+            Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
+
+            Real &x2min = size_d(m).x2min;
+            Real &x2max = size_d(m).x2max;
+            Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
+
+            Real &x3min = size_d(m).x3min;
+            Real &x3max = size_d(m).x3max;
+            Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
+            bool is_ghost = (i < is) || (i > ie) ||
+                            (j < js) || (j > je) ||
+                            (k < ks) || (k > ke);
+
+            printf("Density was nontrivially adjusted on MeshBlock %d!\n"
+                   "  Grid index: (i=%d, j=%d, k=%d)\n"
+                   "  Physical position: (%g, %g, %g)\n"
+                   "  D (old): %.17g\n"
+                   "  D (new): %.17g\n"
+                   "  Ghost zone? %s\n",
+                   m, i, j, k,
+                   x1v, x2v, x3v, cons_pt_old[CDN], cons_pt[CDN],
+                   is_ghost ? "true" : "false");
+          }*/
+          cons(m, IDN, k, j, i) = cons_pt[CDN]*sdetg;
+          cons(m, IM1, k, j, i) = cons_pt[CSX]*sdetg;
+          cons(m, IM2, k, j, i) = cons_pt[CSY]*sdetg;
+          cons(m, IM3, k, j, i) = cons_pt[CSZ]*sdetg;
+          cons(m, IEN, k, j, i) = cons_pt[CTA]*sdetg;
+          for (int n = 0; n < nscal; n++) {
+            cons(m, nhyd + n, k, j, i) = cons_pt[CYD + n]*sdetg;
+          }
+        }
+      }
+      };
+      launch_(c2p_fn_);
+    } else {
+    auto c2p_fn_ = KOKKOS_LAMBDA(const int &idx, int &sumerrs) {
+      int m = (idx)/nkji;
+      int k = (idx - m*nkji)/nji;
+      int j = (idx - m*nkji - k*nji)/ni;
+      int i = (idx - m*nkji - k*nji - j*ni) + il;
+      j += jl;
+      k += kl;
+
+      // Add in a short circuit where FOFC is guaranteed.
+      if (floors_only && fofc_(m, k, j, i)) {
+        return;
+      }
+      if (floors_only && excise) {
+        if (excision_flux_(m,k,j,i)) {
+          return;
+        }
+      }
+
+      // Extract the metric
+      Real g3d[NSPMETRIC], g3u[NSPMETRIC], detg, sdetg;
+      g3d[S11] = adm.g_dd(m, 0, 0, k, j, i);
+      g3d[S12] = adm.g_dd(m, 0, 1, k, j, i);
+      g3d[S13] = adm.g_dd(m, 0, 2, k, j, i);
+      g3d[S22] = adm.g_dd(m, 1, 1, k, j, i);
+      g3d[S23] = adm.g_dd(m, 1, 2, k, j, i);
+      g3d[S33] = adm.g_dd(m, 2, 2, k, j, i);
+      detg = Primitive::GetDeterminant(g3d);
+      sdetg = sqrt(detg);
+      Real isdetg = 1.0/sdetg;
+      adm::SpatialInv(1.0/detg,
+                  g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33],
+                 &g3u[S11], &g3u[S12], &g3u[S13], &g3u[S22], &g3u[S23], &g3u[S33]);
+
+      // Extract the conserved variables
+      Real cons_pt[NCONS], cons_pt_old[NCONS], prim_pt[NPRIM];
+      cons_pt[CDN] = cons_pt_old[CDN] = cons(m, IDN, k, j, i)*isdetg;
+      cons_pt[CSX] = cons_pt_old[CSX] = cons(m, IM1, k, j, i)*isdetg;
+      cons_pt[CSY] = cons_pt_old[CSY] = cons(m, IM2, k, j, i)*isdetg;
+      cons_pt[CSZ] = cons_pt_old[CSZ] = cons(m, IM3, k, j, i)*isdetg;
+      cons_pt[CTA] = cons_pt_old[CTA] = cons(m, IEN, k, j, i)*isdetg;
+      for (int n = 0; n < nscal; n++) {
+        cons_pt[CYD + n] = cons_pt_old[CYD + n] = cons(m, nhyd + n, k, j, i)*isdetg;
+      }
+      // If we're only testing the floors, we can use the CC fields.
+      Real b3u[NMAG];
+      if (floors_only) {
+        b3u[IBX] = bcc0(m, IBX, k, j, i)*isdetg;
+        b3u[IBY] = bcc0(m, IBY, k, j, i)*isdetg;
+        b3u[IBZ] = bcc0(m, IBZ, k, j, i)*isdetg;
+      } else {
+        // Otherwise we don't have the correct CC fields yet, so use
+        // the FC fields.
+        bcc0(m, IBX, k, j, i) = 0.5*(bfc.x1f(m,k,j,i) + bfc.x1f(m,k,j,i+1));
+        bcc0(m, IBY, k, j, i) = 0.5*(bfc.x2f(m,k,j,i) + bfc.x2f(m,k,j+1,i));
+        bcc0(m, IBZ, k, j, i) = 0.5*(bfc.x3f(m,k,j,i) + bfc.x3f(m,k+1,j,i));
+        b3u[IBX] = bcc0(m, IBX, k, j, i)*isdetg;
+        b3u[IBY] = bcc0(m, IBY, k, j, i)*isdetg;
+        b3u[IBZ] = bcc0(m, IBZ, k, j, i)*isdetg;
+      }
+
+      // If we're in an excised region, set the primitives to some default value.
+      Primitive::SolverResult result;
+      if (excise) {
+        // If smooth excision is enabled, do C2P everywhere.
+        if (smoothing) {
+          result = ps_.ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+        } else {
+          if (excision_floor_(m,k,j,i)) {
+            prim_pt[PRH] = dexcise_/mb;
+            prim_pt[PVX] = 0.0;
+            prim_pt[PVY] = 0.0;
+            prim_pt[PVZ] = 0.0;
+            for (int n = 0; n < nscal; n++) {
+              // FIXME: Particle abundances should probably be set to a
+              // default inside an excised region.
+              prim_pt[PYF + n] = cons_pt[CYD]/cons_pt[CDN];
+            }
+            prim_pt[PPR] = eos_.GetPressure(prim_pt[PRH], texcise_, &prim_pt[PYF]);
+            prim_pt[PTM] = texcise_;
+            result.error = Primitive::Error::SUCCESS;
+            result.iterations = 0;
+            result.cons_floor = false;
+            result.prim_floor = false;
+            result.cons_adjusted = true;
+            ps_.PrimToCon(prim_pt, cons_pt, b3u, g3d);
+          } else {
+            result = ps_.ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+          }
+        }
+      } else {
+        result = ps_.ConToPrim(prim_pt, cons_pt, b3u, g3d, g3u);
+      }
+
+      if (result.error != Primitive::Error::SUCCESS && floors_only) {
+        fofc_(m,k,j,i) = true;
+      } else if (!floors_only) {
+        if (result.error != Primitive::Error::SUCCESS && (nerrs_ + sumerrs < errcap_)) {
+          sumerrs++;
+          // Find out where the point went bad and report a bunch of information about it.
+          Real &x1min = size.d_view(m).x1min;
+          Real &x1max = size.d_view(m).x1max;
+          Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
+
+          Real &x2min = size.d_view(m).x2min;
+          Real &x2max = size.d_view(m).x2max;
+          Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
+
+          Real &x3min = size.d_view(m).x3min;
+          Real &x3max = size.d_view(m).x3max;
+          Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
+
+          Kokkos::printf("An error occurred during the primitive solve: %s\n"
+                 "  Location: (%d, %d, %d, %d)\n"
+                 "            (%.17g, %.17g, %.17g)\n"
+                 "  Conserved vars: \n"
+                 "    D   = %.17g\n"
+                 "    Sx  = %.17g\n"
+                 "    Sy  = %.17g\n"
+                 "    Sz  = %.17g\n"
+                 "    tau = %.17g\n"
+                 "    Dye = %.17g\n"
+                 "    Bx  = %.17g\n"
+                 "    By  = %.17g\n"
+                 "    Bz  = %.17g\n"
+                 "  Metric vars: \n"
+                 "    detg = %.17g\n"
+                 "    g_dd = {%.17g, %.17g, %.17g, %.17g, %.17g, %.17g}\n"
+                 "    alp  = %.17g\n"
+                 "    beta = {%.17g, %.17g, %.17g}\n"
+                 "    psi4 = %.17g\n"
+                 "    K_dd = {%.17g, %.17g, %.17g, %.17g, %.17g, %.17g}\n",
+                 ErrorToString(result.error),
+                 m, k, j, i,
+                 x1v, x2v, x3v,
+                 cons_pt_old[CDN], cons_pt_old[CSX], cons_pt_old[CSY], cons_pt_old[CSZ],
+                 cons_pt_old[CTA], cons_pt_old[CYD], b3u[IBX], b3u[IBY], b3u[IBZ], detg,
+                 g3d[S11], g3d[S12], g3d[S13], g3d[S22], g3d[S23], g3d[S33],
+                 adm.alpha(m, k, j, i),
+                 adm.beta_u(m, 0, k, j, i),
+                 adm.beta_u(m, 1, k, j, i), adm.beta_u(m, 2, k, j, i),
+                 adm.psi4(m, k, j, i),
+                 adm.vK_dd(m, 0, 0, k, j, i), adm.vK_dd(m, 0, 1, k, j, i),
+                 adm.vK_dd(m, 0, 2, k, j, i),
+                 adm.vK_dd(m, 1, 1, k, j, i), adm.vK_dd(m, 1, 2, k, j, i),
+                 adm.vK_dd(m, 2, 2, k, j, i));
+          if (nerrs_ + sumerrs == errcap_) {
+            Kokkos::printf("%d C2P errors have been detected on rank %d."
+                   "All future C2P errors\n"
+                   "on this rank will be suppressed. Fix your code!\n",
+                   nerrs_ + sumerrs,rank);
+          }
+        }
+        // Regardless of failure, we need to copy the primitives.
+        prim(m, IDN, k, j, i) = prim_pt[PRH]*mb;
+        prim(m, IVX, k, j, i) = prim_pt[PVX];
+        prim(m, IVY, k, j, i) = prim_pt[PVY];
+        prim(m, IVZ, k, j, i) = prim_pt[PVZ];
+        prim(m, IPR, k, j, i) = prim_pt[PPR];
+        for (int n = 0; n < nscal; n++) {
+          prim(m, nhyd + n, k, j, i) = prim_pt[PYF + n];
+        }
+
+        temperature(m,0,k,j,i) = prim_pt[PTM];
+
+        // If the conservative variables were floored or adjusted for consistency,
+        // we need to copy the conserved variables, too.
+        if (result.cons_floor || result.cons_adjusted) {
+          /*if (fabs((cons_pt[CDN] - cons_pt_old[CDN])/cons_pt_old[CDN]) > 1e-12) {
+            Real &x1min = size.d_view(m).x1min;
+            Real &x1max = size.d_view(m).x1max;
+            Real x1v = CellCenterX(i-is, indcs.nx1, x1min, x1max);
+
+            Real &x2min = size.d_view(m).x2min;
+            Real &x2max = size.d_view(m).x2max;
+            Real x2v = CellCenterX(j-js, indcs.nx2, x2min, x2max);
+
+            Real &x3min = size.d_view(m).x3min;
+            Real &x3max = size.d_view(m).x3max;
+            Real x3v = CellCenterX(k-ks, indcs.nx3, x3min, x3max);
+            bool is_ghost = (i < is) || (i > ie) ||
+                            (j < js) || (j > je) ||
+                            (k < ks) || (k > ke);
+
+            printf("Density was nontrivially adjusted on MeshBlock %d!\n"
+                   "  Grid index: (i=%d, j=%d, k=%d)\n"
+                   "  Physical position: (%g, %g, %g)\n"
+                   "  D (old): %.17g\n"
+                   "  D (new): %.17g\n"
+                   "  Ghost zone? %s\n",
+                   m, i, j, k,
+                   x1v, x2v, x3v, cons_pt_old[CDN], cons_pt[CDN],
+                   is_ghost ? "true" : "false");
+          }*/
+          cons(m, IDN, k, j, i) = cons_pt[CDN]*sdetg;
+          cons(m, IM1, k, j, i) = cons_pt[CSX]*sdetg;
+          cons(m, IM2, k, j, i) = cons_pt[CSY]*sdetg;
+          cons(m, IM3, k, j, i) = cons_pt[CSZ]*sdetg;
+          cons(m, IEN, k, j, i) = cons_pt[CTA]*sdetg;
+          for (int n = 0; n < nscal; n++) {
+            cons(m, nhyd + n, k, j, i) = cons_pt[CYD + n]*sdetg;
+          }
+        }
+      }
+      };
+      launch_(c2p_fn_);
+    }
+
 
     if (floors_only) {
       ps.GetEOSMutable().SetPrimitiveFloorFailure(prim_failure);

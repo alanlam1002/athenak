@@ -140,6 +140,8 @@ void StateChecksum(Mesh *pm, int stage) {
 
 // magweb C-111: con2prim replay count (<time> c2p_replay, default 0 = off), read below
 int cfcopt_c2p_replay = 0;
+// magweb C-113: con2prim launch variant (<time> c2p_variant, default 0 = original launch)
+int cfcopt_c2p_variant = 0;
 
 // cfc_opt diagnostic hook: checkpoint from outside the driver (dyn_grmhd ConToPrim)
 void CfcOptStateChecksum(Mesh *pm, int stage) { StateChecksum(pm, stage); }
@@ -540,6 +542,7 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdfla
       cs_cmax = pin->GetOrAddInteger("time", "state_checksum_cmax", -1);
     }
     cfcopt_c2p_replay = pin->GetOrAddInteger("time", "c2p_replay", 0);
+    cfcopt_c2p_variant = pin->GetOrAddInteger("time", "c2p_variant", 0);
     StateChecksum(pmesh, -1);
     while ((pmesh->time < tlim) && (pmesh->ncycle < nlim || nlim < 0) &&
            (elapsed_time < wall_time)) {

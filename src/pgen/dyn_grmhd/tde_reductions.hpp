@@ -10,6 +10,7 @@
 //!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
 //!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota);
 //!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max);
+//!   tde_spin_core R-302 6(b)/R-304 P5: the same in rho > 1e-2 and 1e-1 rho_max within 4 M (the remnant's body);
 //!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03);
 //!   tde_lag      research R-304 P4(a): the remnant's Hill sphere, L1/L2 plane fluxes and masses;
 //!   tde_stream   research R-304 P9(a): the stream's thickness profile H_z(r), bound/unbound.
@@ -70,6 +71,7 @@ struct TDERedParams {
   Real lag_r = 0.0, lag_disc = 2.0, lag_dw = 0.25;   // tde_lag: r_H override, disc/r_H, slab
   Real stream_rho = 0.0, stream_rexcl = 3.0, stream_rmin = 5.0, stream_rmax = 500.0;
   Real n0[3] = {0.0, 0.0, 1.0};      // the initial orbit's normal (tde_stream)
+  Real spin_core[2] = {1.0e-2, 1.0e-1};   // tde_spin_core: rho > f rho_max within red_spin_r3
 };
 TDERedParams tde_red;
 
@@ -187,6 +189,8 @@ void TDEReductionInit(ParameterInput *pin) {
   tde_red.stream_rexcl = rd("red_stream_rexcl", 3.0);
   tde_red.stream_rmin = rd("red_stream_rmin", 5.0);
   tde_red.stream_rmax = rd("red_stream_rmax", 500.0);
+  tde_red.spin_core[0] = rd("red_spin_core1", 1.0e-2);
+  tde_red.spin_core[1] = rd("red_spin_core2", 1.0e-1);
   {  // the initial orbit's normal: (x_s - x_BH) x V at t = 0 from the deck (+z if absent)
     Real xs[3], V[3], n[3];
     const char *ax[3] = {"1", "2", "3"};
@@ -649,35 +653,41 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
 // tde_moments' local region: pass A the D-weighted centroid c_q and mean velocity v_q
 // (relative to x_m, v_m), pass B relative to (c_q, v_q): M, the residual first moment
 // sum D (x - c) (3), J_spin from D (v - v_c) (3) and from S (3), I^ij about c (6).
-constexpr int kSpinNR = 4, kSpinA = 7, kSpinB = 16;
+constexpr int kSpinA = 7, kSpinB = 16;
 
-void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+//! the per-region spin sums for NR regions: region q = |x - x_m| < rb[q] and (df[q] <= 0 or rho > df[q] rho_max).
+//! tde_spin is NR = 4 (balls r1, r2, r3; the r3 ball with rho > red_spin_rhofrac rho_max); tde_spin_core (R-302 6(b),
+//! R-304 P5) is NR = 2 (the r3 ball with rho > red_spin_core1/2 rho_max, default 1e-2 and 1e-1: the remnant's body
+//! without most of the tails). The arithmetic per region is the one tde_spin always had.
+template <int NR>
+void TDESpinRegions(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm, const Real rb[NR],
+                    const Real dfr[NR], const char *const rn[NR]) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   const TDECellAccess A = TDEAccess(pm);
   Real rmax, cm[7];
   TDERhoMaxCell(pmbp, A, rmax, cm);
   const Real xm[3] = {cm[0], cm[1], cm[2]}, vm[3] = {cm[3], cm[4], cm[5]};
-  const Real r2q[3] = {tde_red.spin_r[0]*tde_red.spin_r[0], tde_red.spin_r[1]*tde_red.spin_r[1],
-                       tde_red.spin_r[2]*tde_red.spin_r[2]};
-  const Real rthr = tde_red.spin_rhofrac*rmax;
-  Real pa[kSpinNR*kSpinA];
-  fixred::FixSum<kSpinNR*kSpinA>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
-    for (int n = 0; n < kSpinNR*kSpinA; ++n) t[n] = 0.0;
+  Real r2q[NR], rth[NR];
+  for (int q = 0; q < NR; ++q) { r2q[q] = rb[q]*rb[q]; rth[q] = dfr[q]*rmax; }
+  bool hasd[NR];
+  for (int q = 0; q < NR; ++q) hasd[q] = dfr[q] > 0.0;
+  Real pa[NR*kSpinA];
+  fixred::FixSum<NR*kSpinA>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < NR*kSpinA; ++n) t[n] = 0.0;
     TDECell c; A.Get(m, k, j, i, c);
     if (!c.ok) return;
     Real Y[3], d2 = 0.0;
     for (int a = 0; a < 3; ++a) { Y[a] = c.x[a] - xm[a]; d2 += Y[a]*Y[a]; }
-    const bool in[kSpinNR] = {d2 < r2q[0], d2 < r2q[1], d2 < r2q[2], d2 < r2q[2] && c.rho > rthr};
     const Real dm = c.D*c.dV;
-    for (int q = 0; q < kSpinNR; ++q) {
-      if (!in[q]) continue;
+    for (int q = 0; q < NR; ++q) {
+      if (!(d2 < r2q[q] && (!hasd[q] || c.rho > rth[q]))) continue;
       Real *u = t + q*kSpinA;
       u[0] = dm;
       for (int a = 0; a < 3; ++a) { u[1 + a] = dm*Y[a]; u[4 + a] = dm*(c.v[a] - vm[a]); }
     }
   }, pa);
-  Real xc[kSpinNR][3], vc[kSpinNR][3];
-  for (int q = 0; q < kSpinNR; ++q) {
+  Real xc[NR][3], vc[NR][3];
+  for (int q = 0; q < NR; ++q) {
     const Real *u = pa + q*kSpinA;
     for (int a = 0; a < 3; ++a) {
       xc[q][a] = xm[a] + (u[0] > 0.0 ? u[1 + a]/u[0] : 0.0);
@@ -685,21 +695,20 @@ void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     }
   }
   // flatten for the device lambda
-  Real cc[kSpinNR*6];
-  for (int q = 0; q < kSpinNR; ++q) for (int a = 0; a < 3; ++a) {
+  Real cc[NR*6];
+  for (int q = 0; q < NR; ++q) for (int a = 0; a < 3; ++a) {
     cc[6*q + a] = xc[q][a]; cc[6*q + 3 + a] = vc[q][a];
   }
-  Real pb[kSpinNR*kSpinB];
-  fixred::FixSum<kSpinNR*kSpinB>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
-    for (int n = 0; n < kSpinNR*kSpinB; ++n) t[n] = 0.0;
+  Real pb[NR*kSpinB];
+  fixred::FixSum<NR*kSpinB>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < NR*kSpinB; ++n) t[n] = 0.0;
     TDECell c; A.Get(m, k, j, i, c);
     if (!c.ok) return;
     Real d2 = 0.0;
     for (int a = 0; a < 3; ++a) d2 += (c.x[a] - xm[a])*(c.x[a] - xm[a]);
-    const bool in[kSpinNR] = {d2 < r2q[0], d2 < r2q[1], d2 < r2q[2], d2 < r2q[2] && c.rho > rthr};
     const Real dm = c.D*c.dV;
-    for (int q = 0; q < kSpinNR; ++q) {
-      if (!in[q]) continue;
+    for (int q = 0; q < NR; ++q) {
+      if (!(d2 < r2q[q] && (!hasd[q] || c.rho > rth[q]))) continue;
       Real *u = t + q*kSpinB;
       Real Y[3], Du[3], S[3], l[3];
       for (int a = 0; a < 3; ++a) {
@@ -714,12 +723,11 @@ void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     }
   }, pb);
   L.clear(); V.clear();
-  const char *rn[kSpinNR] = {"r1", "r2", "r3", "rho"};
   const char *ax = "xyz";
   const char *ij[6] = {"xx", "xy", "xz", "yy", "yz", "zz"};
   for (int a = 0; a < 3; ++a) { L.push_back(std::string("xm_") + ax[a]); V.push_back(xm[a]); }
   L.push_back("rho_m"); V.push_back(rmax);
-  for (int q = 0; q < kSpinNR; ++q) {
+  for (int q = 0; q < NR; ++q) {
     const std::string p = std::string(rn[q]) + "_";
     const Real *u = pb + q*kSpinB;
     for (int a = 0; a < 3; ++a) { L.push_back(p + "xc_" + ax[a]); V.push_back(xc[q][a]); }
@@ -729,6 +737,20 @@ void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_S_" + ax[a]); V.push_back(u[7 + a]); }
     for (int a = 0; a < 6; ++a) { L.push_back(p + "I_" + ij[a]); V.push_back(u[10 + a]); }
   }
+}
+
+void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  const Real rb[4] = {tde_red.spin_r[0], tde_red.spin_r[1], tde_red.spin_r[2], tde_red.spin_r[2]};
+  const Real df[4] = {0.0, 0.0, 0.0, tde_red.spin_rhofrac};
+  const char *const rn[4] = {"r1", "r2", "r3", "rho"};
+  TDESpinRegions<4>(L, V, pm, rb, df, rn);
+}
+
+void TDESpinCore(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  const Real rb[2] = {tde_red.spin_r[2], tde_red.spin_r[2]};
+  const Real df[2] = {tde_red.spin_core[0], tde_red.spin_core[1]};
+  const char *const rn[2] = {"rho1e-2", "rho1e-1"};
+  TDESpinRegions<2>(L, V, pm, rb, df, rn);
 }
 
 //------------------------------------------------------------------------------------------
@@ -1259,6 +1281,8 @@ void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vect
     TDEDmde(L, V, pm);
   } else if (var == "tde_spin") {
     TDESpin(L, V, pm);
+  } else if (var == "tde_spin_core") {
+    TDESpinCore(L, V, pm);
   } else if (var == "tde_ham") {
     TDEHam(L, V, pm);
   } else if (var == "tde_lag") {
@@ -1268,7 +1292,7 @@ void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vect
   } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "file_type = red: unknown variable '" << var << "' (tde_moments, "
-              << "tde_tier1, tde_dmde, tde_spin, tde_ham, tde_lag, tde_stream)" << std::endl;
+              << "tde_tier1, tde_dmde, tde_spin, tde_spin_core, tde_ham, tde_lag, tde_stream)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
   RedCheckNonNeg(var.c_str(), L, V, pm->time);   // R-302 3(b)

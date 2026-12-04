@@ -70,12 +70,17 @@ inline void Normalize(int64_t *l) {
   }
 }
 
-//! the limbs' value times 2^(e - 128), rounded once to double
+//! the limbs' value times 2^(e - 128) as a double. After Normalize, |l0|, |l1| < 2^38 and l2
+//! carries the rest (up to ~2^62: many rows). The value is assembled limb by limb in double
+//! (deterministic: the same limbs give the same bits). An earlier version built (l2 << 76) in an
+//! __int128, which overflows once l2 >= 2^51, i.e. a column sum >= ~2^13 times its largest row
+//! (c334: region volumes over ~1e5 rows came out negative).
 inline Real ToReal(int64_t *l, const int e) {
   Normalize(l);
-  const __int128 v = (static_cast<__int128>(l[2]) << 76) +
-                     (static_cast<__int128>(l[1]) << 38) + static_cast<__int128>(l[0]);
-  return std::ldexp(static_cast<Real>(v), e - 128);
+  const Real hi = std::ldexp(static_cast<Real>(l[2]), e - 128 + 76);
+  const Real mid = std::ldexp(static_cast<Real>(l[1]), e - 128 + 38);
+  const Real lo = std::ldexp(static_cast<Real>(l[0]), e - 128);
+  return hi + (mid + lo);
 }
 
 //! the cell key (gid, k, j, i) as one int64 (gid < 2^31, k, j, i < 2^10 with ghosts)

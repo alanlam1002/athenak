@@ -23,7 +23,8 @@
 // Hysteresis: want_ref uses the thresholds above, want_deref relaxed ones (densities times
 // amr_deref_factor < 1, N_H and N_J divided by it, so want_deref >= want_ref). Flag +1 if level <
 // want_ref; -1 if level > want_deref AND the block has sat at its level for >=
-// amr_min_residence cycles; else 0. Residence (C-233): the first check cycle at which each
+// amr_min_residence fine steps (R-301: = cycles without LTS; a window counts F_sync under LTS);
+// else 0. Residence (C-233): the first check at which each
 // (lx1, lx2, lx3, level) existed, kept for EVERY block of the mesh on every rank (each rank
 // replays the same global block list, so the map is identical on all ranks and a block that
 // migrates ranks keeps its count; before C-233 it was per rank and migration restarted it),
@@ -71,6 +72,7 @@ struct TDEDebrisParams {
   int lev_core, lev_floor, lev_stream;
   Real deref_factor;
   int min_residence;
+  int fine_per_cycle = 1;   // R-301: fine steps per driver cycle (1; F_sync under LTS)
   bool dryrun;
   int diag_ncycle;
   Real gamma;                 // ideal-gas Gamma for the Jeans length
@@ -80,8 +82,14 @@ struct TDEDebrisParams {
 };
 TDEDebrisParams tde_deb;
 
-// residence (C-233): key (lx1, lx2, lx3, level) -> the first check cycle it existed
+// residence (C-233): key (lx1, lx2, lx3, level) -> the first check at which it existed, on the
+// fine-step clock tde_deb_clock (R-301): the clock advances by fine_per_cycle per driver cycle
+// between checks, so with F = 1 (no LTS) it equals pmesh->ncycle and every count is the cycle
+// count of C-233 exactly; under LTS (a driver cycle = one window of F_sync fine steps) the
+// residence is counted in fine steps.
 std::map<std::array<int, 4>, int> tde_deb_first_seen;
+long tde_deb_clock = 0;          // the fine-step clock at the last check
+int tde_deb_clock_cycle = -1;    // pmesh->ncycle at the last check (-1: not started)
 // a restart's saved residence, applied at the first check (the mesh is complete then)
 std::string tde_deb_rst_state;
 
@@ -104,10 +112,19 @@ void TDEDebrisApplyResidence(const Mesh *pm) {
   std::stringstream ss(tde_deb_rst_state);
   tde_deb_rst_state.clear();
   std::string tok;
-  long ncyc = -1, nmb = -1, minres = -1;
+  long ncyc = -1, nmb = -1, minres = -1, clk = -1;
   unsigned long long hash = 0;
   std::getline(ss, tok, ';');
-  if (std::sscanf(tok.c_str(), "v1 %ld %ld %ld %llx", &ncyc, &nmb, &minres, &hash) != 4) {
+  // v1 (C-233): "v1 ncycle nmb minres hash", entries in cycles = fine steps (F = 1 when written);
+  // v2 (R-301, written only when F > 1): "v2 ncycle clock nmb minres hash", entries on the clock
+  bool ok = false;
+  if (std::sscanf(tok.c_str(), "v1 %ld %ld %ld %llx", &ncyc, &nmb, &minres, &hash) == 4) {
+    clk = ncyc; ok = true;
+  } else if (std::sscanf(tok.c_str(), "v2 %ld %ld %ld %ld %llx", &ncyc, &clk, &nmb, &minres,
+                         &hash) == 5) {
+    ok = true;
+  }
+  if (!ok) {
     if (global_variable::my_rank == 0)
       std::cout << "### WARNING tde_debris: amr_residence_state unreadable; every residence "
                 << "starts now (not bitwise continuous)" << std::endl;
@@ -134,14 +151,18 @@ void TDEDebrisApplyResidence(const Mesh *pm) {
     const std::array<int, 4> key = {ll.lx1, ll.lx2, ll.lx3, ll.level};
     auto it = listed.find(key);
     if (it == listed.end()) {
-      tde_deb_first_seen[key] = static_cast<int>(ncyc - minres);
+      tde_deb_first_seen[key] = static_cast<int>(clk - minres);
     } else if (it->second >= 0) {
       tde_deb_first_seen[key] = it->second;
     }
   }
+  // the clock continues from the saved value (ages kept in fine steps whatever F is now)
+  tde_deb_clock = clk;
+  tde_deb_clock_cycle = static_cast<int>(ncyc);
   if (global_variable::my_rank == 0)
     std::cout << "tde_debris: residence restored for " << pm->nmb_total << " blocks ("
-              << listed.size() << " listed) from cycle " << ncyc << std::endl;
+              << listed.size() << " listed) from cycle " << ncyc << " (clock " << clk
+              << ", F = " << tde_deb.fine_per_cycle << ")" << std::endl;
 }
 
 // criterion ids for the diagnostics (want_ref attribution, ties in this order)
@@ -371,13 +392,21 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
   // residence (C-233): the first check cycle at which each block existed, for every block of
   // the mesh (identical on all ranks); a staged restart state is applied first
   if (!tde_deb_rst_state.empty()) TDEDebrisApplyResidence(pmesh);
+  // R-301: the fine-step clock (= ncycle when F = 1 throughout)
+  if (tde_deb_clock_cycle < 0) {
+    tde_deb_clock = pmesh->ncycle;
+  } else {
+    tde_deb_clock += static_cast<long>(tde_deb.fine_per_cycle)*(pmesh->ncycle - tde_deb_clock_cycle);
+  }
+  tde_deb_clock_cycle = pmesh->ncycle;
+  const int clock_now = static_cast<int>(tde_deb_clock);
   static bool warned_nan = false;
   std::map<std::array<int, 4>, int> seen_now;
   for (int g = 0; g < pmesh->nmb_total; ++g) {
     const LogicalLocation &lg = pmesh->lloc_eachmb[g];
     const std::array<int, 4> kg = {lg.lx1, lg.lx2, lg.lx3, lg.level};
     auto ig = tde_deb_first_seen.find(kg);
-    seen_now[kg] = (ig == tde_deb_first_seen.end()) ? pmesh->ncycle : ig->second;
+    seen_now[kg] = (ig == tde_deb_first_seen.end()) ? clock_now : ig->second;
   }
 
   // wants are clipped to the mesh's max level only when applied; a dry run reports
@@ -398,7 +427,7 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
     const LogicalLocation &ll = pmesh->lloc_eachmb[m + mbs];
     const int level = ll.level - pmesh->root_level;
     const std::array<int, 4> key = {ll.lx1, ll.lx2, ll.lx3, ll.level};
-    const int residence = pmesh->ncycle - seen_now[key];
+    const int residence = clock_now - seen_now[key];   // fine steps (R-301)
 
     // BH box distance (tde_track's AABB form)
     auto dist2 = [&](const Real px, const Real py, const Real pz) {
@@ -512,10 +541,22 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
 //! min_residence hash;" + one "lx1,lx2,lx3,level,c0;" per block that matters: resident fewer
 //! than min_residence cycles (c0), or created by this cycle's regrid, after the check (c0 = -1).
 //! Every other block is resident >= min_residence. Identical on all ranks.
+//! R-301: with F > 1 (LTS) the clock differs from ncycle and the string is "v2 ncycle clock
+//! nmb_total min_residence hash;" with c0 on the clock; a v1 string is read as clock = ncycle.
 void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin) {
   std::ostringstream os;
-  os << "v1 " << pm->ncycle << " " << pm->nmb_total << " " << tde_deb.min_residence << " "
-     << std::hex << TDEDebrisTreeHash(pm) << std::dec << ";";
+  // the clock now (it advances at the checks; between checks it is the last check's value
+  // plus F per cycle since). With F = 1 it is ncycle and the v1 string is C-233's byte for byte.
+  const long clk = (tde_deb_clock_cycle < 0) ? pm->ncycle :
+                   tde_deb_clock + static_cast<long>(tde_deb.fine_per_cycle)*
+                                   (pm->ncycle - tde_deb_clock_cycle);
+  if (clk == pm->ncycle) {
+    os << "v1 " << pm->ncycle << " " << pm->nmb_total << " " << tde_deb.min_residence << " "
+       << std::hex << TDEDebrisTreeHash(pm) << std::dec << ";";
+  } else {
+    os << "v2 " << pm->ncycle << " " << clk << " " << pm->nmb_total << " "
+       << tde_deb.min_residence << " " << std::hex << TDEDebrisTreeHash(pm) << std::dec << ";";
+  }
   long nlist = 0;
   for (int g = 0; g < pm->nmb_total; ++g) {
     const LogicalLocation &ll = pm->lloc_eachmb[g];
@@ -524,7 +565,7 @@ void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin) {
     int c0;
     if (it == tde_deb_first_seen.end()) {
       c0 = -1;
-    } else if (pm->ncycle - it->second < tde_deb.min_residence) {
+    } else if (clk - it->second < tde_deb.min_residence) {
       c0 = it->second;
     } else {
       continue;

@@ -1088,6 +1088,29 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     tde_deb.lev_stream    = pin->GetOrAddInteger("problem", "amr_level_stream", 5);
     tde_deb.deref_factor  = pin->GetOrAddReal("problem", "amr_deref_factor", 0.5);
     tde_deb.min_residence = pin->GetOrAddInteger("problem", "amr_min_residence", 10);
+    // R-301: amr_min_residence counts fine steps. F = fine steps per driver cycle: 1 unless
+    // <lts> enable = true (and not dry_run), then the LTS window F_sync = 2^(k_max + hole_m),
+    // hole_m = the smallest m in 0..3 with 2^-m <= hole_cfl_factor (wip/lts lts.cpp:181-190).
+    // Read without GetOrAdd, so a deck without <lts> is unchanged (F = 1: C-233 exactly).
+    {
+      int f = 1;
+      if (pin->DoesParameterExist("lts", "enable") && pin->GetBoolean("lts", "enable") &&
+          !(pin->DoesParameterExist("lts", "dry_run") && pin->GetBoolean("lts", "dry_run"))) {
+        const int k = pin->DoesParameterExist("lts", "k_max") ? pin->GetInteger("lts", "k_max")
+                                                              : 3;
+        const Real hf = pin->DoesParameterExist("lts", "hole_cfl_factor") ?
+                        pin->GetReal("lts", "hole_cfl_factor") : 1.0;
+        int hm = 0;
+        while (hm < 3 && std::ldexp(1.0, -hm) > hf) ++hm;
+        f = 1 << (k + hm);
+      }
+      // test override (c333: a proj/tde binary rejects an <lts> block): <problem>
+      // amr_residence_fine_per_cycle = F, read only if present
+      if (pin->DoesParameterExist("problem", "amr_residence_fine_per_cycle")) {
+        f = pin->GetInteger("problem", "amr_residence_fine_per_cycle");
+      }
+      tde_deb.fine_per_cycle = f;
+    }
     tde_deb.dryrun        = pin->GetOrAddBoolean("problem", "amr_dryrun", false);
     tde_deb.diag_ncycle   = pin->GetOrAddInteger("problem", "amr_diag_ncycle", 50);
     tde_deb.gamma         = pin->GetOrAddReal("mhd", "gamma", 5.0/3.0);

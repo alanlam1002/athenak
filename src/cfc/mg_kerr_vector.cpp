@@ -919,6 +919,47 @@ std::vector<Real> MGKerrVectorDriver::RunCycles(Driver *pdriver, int ncyc) {
   return d;
 }
 
+std::vector<Real> MGKerrVectorDriver::RunTruncCycles(Driver *pdriver, int ncyc, int depth,
+                                                     int nbot) {
+  std::vector<Real> d;
+  const int start = ntotallevel_ - 1;
+  // keep to the block levels: the step from level nrootlevel_ + nreflevel_ transfers to root
+  depth = std::max(1, std::min(depth, start - (nrootlevel_ + nreflevel_) - 1));
+  d.push_back(TotalDefectNorm());
+  for (int n = 0; n < ncyc; ++n) {
+    if (mp_self_ || n == 0) { ComputeMoments(); }
+    current_level_ = start;
+    pmg = mglevels_;
+    coffset_ ^= 1;
+    for (int l = 0; l < depth; ++l) OneStepToCoarser(pdriver, npresmooth_);
+    OneStepToCoarser(pdriver, nbot);      // the bottom: FAS RHS, nbot pairs, restrict
+    {   // one level below: fill its ghosts as the to-finer step will, then uold = u, so the
+        // prolongated correction is exactly zero (interior and ghosts)
+      auto &tl = pmy_pack_->tl_map;
+      const std::string nm = "mg_trunc_fill";
+      tl.erase(nm);
+      tl.emplace(std::make_pair(nm, std::make_shared<TaskList>()));
+      TaskID none(0);
+      TaskID fc = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::FillCoarseBoundary, "FillCoarseBoundary"), none);
+      TaskID ir = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::StartReceive, "StartReceive"), none);
+      TaskID sd = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::SendBoundary, "SendBoundary"), fc);
+      TaskID dr = ir | sd;
+      TaskID rv = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::RecvBoundary, "RecvBoundary"), dr);
+      TaskID pb = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::PhysicalBoundary, "PhysicalBoundary"), rv);
+      TaskID pf = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::ProlongateFCBoundary, "ProlongateFCBoundary"), pb);
+      TaskID cs = tl[nm]->AddTask(MGT(&MGKerrVectorDriver::ClearSend, "ClearSend"), pf);
+      tl[nm]->AddTask(MGT(&MGKerrVectorDriver::ClearRecv, "ClearRecv"), cs);
+      pdriver->ExecuteTaskList(pmy_mesh_, nm, 0);
+      Kokkos::fence();
+      mglevels_->StoreOldData();
+    }
+    while (current_level_ < start) OneStepToFiner(pdriver, npostsmooth_);
+    d.push_back(TotalDefectNorm());
+  }
+  Kokkos::fence();
+  return d;
+}
+
 void MGKerrVectorDriver::SmoothFinestOnly(Driver *pdriver, int nsweep) {
   if (nsweep <= 0) return;
   current_level_ = ntotallevel_ - 1;

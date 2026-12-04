@@ -1065,6 +1065,7 @@ void MultigridDriver::ReadConvergenceOptions(ParameterInput *pin,
   physbc_after_fc_ = pin->GetOrAddBoolean(block, "mg_physbc_after_fc", false);   // K-028
   octet_cbuf_center_ = pin->GetOrAddBoolean(block, "mg_octet_cbuf_center", false);   // K-028
   correction_refill_ = pin->GetOrAddBoolean(block, "mg_correction_refill", false);   // K-028
+  octet_xfer_oldbc_ = pin->GetOrAddBoolean(block, "mg_octet_xfer_oldbc", false);   // K-028l
 }
 
 //----------------------------------------------------------------------------------------
@@ -2315,12 +2316,26 @@ void MultigridDriver::SetOctetBoundariesBeforeTransfer(bool folddata) {
       }
     }
 
+    if (octet_xfer_oldbc_) {   // K-028l: the centres before the buffers' physical BC
+      const int l = mgroot_->ngh_, r = l + 1;
+      for (int v = 0; v < nvar_; ++v) {
+        BufRef(cbuf_, 3, v, 1, 1, 1) = 0.125*(oct.U(v,l,l,l)+oct.U(v,l,l,r)
+            +oct.U(v,l,r,l)+oct.U(v,r,l,l)+oct.U(v,r,r,l)+oct.U(v,r,l,r)
+            +oct.U(v,l,r,r)+oct.U(v,r,r,r));
+        if (folddata)
+          BufRef(cbufold_, 3, v, 1, 1, 1) = 0.125*(oct.Uold(v,l,l,l)+oct.Uold(v,l,l,r)
+              +oct.Uold(v,l,r,l)+oct.Uold(v,r,l,l)+oct.Uold(v,r,r,l)+oct.Uold(v,r,l,r)
+              +oct.Uold(v,l,r,r)+oct.Uold(v,r,r,r));
+      }
+    }
     ApplyPhysicalBoundariesOctet(oct, true);
+    if (octet_xfer_oldbc_ && folddata) ApplyPhysicalBoundariesOctet(oct, true, cbufold_.data());
     if (folddata)
       ProlongateOctetBoundaries(oct, cbuf_, cbufold_, nvar_, ncoarse_, folddata);
     else
       ProlongateOctetBoundaries(oct, cbuf_, cbufold_, nvar_, ncoarse_, false);
     ApplyPhysicalBoundariesOctet(oct, false);
+    if (octet_xfer_oldbc_ && folddata) ApplyPhysicalBoundariesOctet(oct, false, oct.uold);
   }
 }
 
@@ -2330,7 +2345,7 @@ void MultigridDriver::SetOctetBoundariesBeforeTransfer(bool folddata) {
 //! \brief Apply physical boundary conditions to an octet at the domain boundary.
 //! fcbuf=true: apply to the coarse buffer (ngh x ngh), fcbuf=false: apply to oct.u
 
-void MultigridDriver::ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf) {
+void MultigridDriver::ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf, Real *alt) {
   if (pmy_mesh_->strictly_periodic) return;
   const LogicalLocation &loc = oct.loc;
   int lev = loc.level - locrootlevel_;
@@ -2644,9 +2659,9 @@ void MultigridDriver::ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf) {
 
   if (fcbuf) {
     int nc_cbuf = 1 + 2*ngh;
-    apply_bc(cbuf_.data(), nc_cbuf);
+    apply_bc((alt != nullptr) ? alt : cbuf_.data(), nc_cbuf);   // K-028l: alt = cbufold_
   } else {
-    apply_bc(oct.u, oct.nc);
+    apply_bc((alt != nullptr) ? alt : oct.u, oct.nc);           // K-028l: alt = oct.uold
   }
 }
 

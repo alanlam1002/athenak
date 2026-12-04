@@ -564,7 +564,7 @@ class MultigridDriver {
        std::vector<Real> &cbuf, std::vector<Real> &cbufold,
        int nvar, int un_nc, const LogicalLocation &loc,
        int ox1, int ox2, int ox3, bool folddata);
-  void ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf);
+  void ApplyPhysicalBoundariesOctet(MGOctet &oct, bool fcbuf, Real *alt = nullptr);
 
   // physics-dependent octet operations (virtual, overridden in derived drivers)
   virtual void SmoothOctet(MGOctet &oct, int rlev, int color) = 0;
@@ -718,6 +718,16 @@ class MultigridDriver {
   // reflects the buffer, so the buffer cell across a physical face is -centre (zerofixed)
   // rather than -0 (the centre was filled only later, in ProlongateOctetBoundaries).
   bool octet_cbuf_center_ = false;
+  // K-028l (wip/kerr): <block> mg_octet_xfer_oldbc (default false). On: in
+  // SetOctetBoundariesBeforeTransfer (the octets' ghosts that SetFromRootGrid copies into the
+  // coarsest block level, u AND uold, before the first block-level Prolongate forms u - uold
+  // there), (1) the coarse buffers' centres (cbuf_, and cbufold_ with folddata) are filled
+  // before the physical BC reflects them, and (2) the physical BC is applied to cbufold_ and
+  // oct.uold as well as to cbuf_ and oct.u. Off: cbufold_'s cells across a physical face stay
+  // 0 while cbuf_'s are reflections, so where a coarser neighbour sits beside a physical face
+  // the prolongated u and uold ghosts differ by a term in u itself, a correction that does not
+  // vanish at convergence (the K-028 junction floor).
+  bool octet_xfer_oldbc_ = false;
   // K-028 (wip/kerr): <block> mg_correction_refill (default false). On: in the block levels'
   // to-finer step the correction u - uold is formed on the coarse level BEFORE its boundary
   // fill, and the fill (exchange, PhysicalBoundary, FC ghosts) then acts on the correction, so

@@ -330,6 +330,7 @@ frame_ramp_shape = smoothstep   # C^1 ramp
 frame_ramp_time = 50.0
 frame_lost_arm_time = 541.1   # t_p + 50
 <problem>
+red_lag_dw = 0.125   # R-304 P4(a): the L1/L2 slab width (M); 4 cells at 1/32, 8 at 1/64 (c341b)
 isotropic   = true      # required: CFC solves for the isotropic-gauge metric AND
                          # is required by star_vel_x1/2/3 (see dyngr_tov.cpp)
 rhoc        = 3.24e-4   # converted from 3.24e-12 (Msun=1 units) via lambda^2
@@ -449,4 +450,16 @@ dt = 0.5
 <output15>
 file_type = red      # C-306: CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat
 variable = tde_ham
+dt = 2.0
+
+# R-304 P4(a)/P9(a) (user 2026-12-04 "Go ahead with P9(a) and P4(a)"): the remnant's Hill sphere and L1/L2 fluxes, the stream's
+# thickness profile. red_lag_dw 0.125 M: 4 cells at 1/32, 8 at 1/64 (c341b: 0.25 M = 60% of r_H at C1 closes to 3-9%).
+<output16>
+file_type = red      # R-304 P4(a)
+variable = tde_lag
+dt = 0.5
+
+<output17>
+file_type = red      # R-304 P9(a)
+variable = tde_stream
 dt = 2.0

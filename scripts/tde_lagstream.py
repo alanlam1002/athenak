@@ -143,8 +143,17 @@ def main():
         ax[0, 1].plot(tt, L['m_rH'], label=f'{r["label"]} m(<r_H)')
         ax[0, 1].plot(tt, L['M_bound_Hill'], '--', label=f'{r["label"]} bound in r_H')
         res = {}
+        # the planes are anchored on c, which moves at dc/dt, not exactly at v_c (the local region's membership
+        # changes; c341b: 1.8e-4 along n at P18 C1); in-run rates are relative to v_c, so correct by the slab's
+        # surface density: F -> F - sigma (dc/dt - v_c).e_out, sigma = M_slab/dw, e_out = -n (L1), +n (L2)
+        X = np.array([L['xc_' + q] - L['xBH_' + q] for q in 'xyz']).T
+        vc = np.array([L['vc_' + q] for q in 'xyz']).T
+        nn = X / np.maximum(np.linalg.norm(X, axis=1), 1e-300)[:, None]
+        dn = ((np.gradient(X, t, axis=0) - vc) * nn).sum(1) if len(t) > 2 else np.zeros_like(t)
+        res['dcdt_minus_vc_along_n_mean'] = float(np.mean(dn))
         for p in ['L1', 'L2']:
-            net = L[f'{p}_Fout'] - L[f'{p}_Fin']
+            sgn = -1.0 if p == 'L1' else 1.0
+            net = L[f'{p}_Fout'] - L[f'{p}_Fin'] - L[f'{p}_M_slab'] / L['dw'] * dn * sgn
             cum = np.concatenate([[0.0], np.cumsum(0.5 * (net[1:] + net[:-1]) * np.diff(t))])
             ax[1, 0].plot(tt, L[f'{p}_Fout'], label=f'{r["label"]} {p} out')
             ax[1, 0].plot(tt, L[f'{p}_Fin'], ':', label=f'{r["label"]} {p} in')
@@ -154,7 +163,8 @@ def main():
             if f'{p}_Fout_all' in L and len(t) > 2:
                 # closure: d/dt M_beyond_all = Fout_all - Fin_all - (M_slab_all/dw) dr_H/dt (the plane's drift)
                 lhs = np.gradient(L[f'M_beyond{p}_all'], t)
-                rhs = L[f'{p}_Fout_all'] - L[f'{p}_Fin_all'] - L[f'{p}_M_slab_all'] / L['dw'] * np.gradient(L['r_H'], t)
+                rhs = (L[f'{p}_Fout_all'] - L[f'{p}_Fin_all']
+                       - L[f'{p}_M_slab_all'] / L['dw'] * (np.gradient(L['r_H'], t) + dn * sgn))
                 ok = (L['rH_status'] < 2)
                 if ok.sum() > 2:
                     res[p]['closure_int_lhs'] = float(np.trapezoid(lhs[ok], t[ok]))

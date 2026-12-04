@@ -497,7 +497,7 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
   eos.ConsToPrim(u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
                  w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
   if (nrep > 0) {
-    auto mk = [](const DvceArray5D<Real> &a, const char *nm) {
+    auto mk = [](const DvceArray5D<Real> &a, const std::string &nm) {
       DvceArray5D<Real> b(Kokkos::view_alloc(Kokkos::WithoutInitializing, nm),
                           a.extent(0), a.extent(1), a.extent(2), a.extent(3), a.extent(4));
       Kokkos::deep_copy(b, a);

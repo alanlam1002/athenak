@@ -112,12 +112,15 @@ def cells(fn, rcut=3.0, nscal=1):
     t = header(fn)
     nmb, root = t['nmb'], t['root']
     x1min, x2min, x3min, x1max, x2max, x3max = t['size'][:6]
-    nx, ng = 16, 4
-    no = nx + 2 * ng
-    nmhd = 5 + nscal
-    ncc = no**3
-    bsz = (no + 1) * no * no * 3
-    exp = (nmhd * ncc + bsz + 17 * ncc) * 8
+    ng, nmhd = 4, 5 + nscal
+    # the MeshBlock size: the first of 16, 32, 8, 64 whose record layout fits data_size (c330: 32^3)
+    for nx in (16, 32, 8, 64):
+        no = nx + 2 * ng
+        ncc = no**3
+        bsz = (no + 1) * no * no * 3
+        exp = (nmhd * ncc + bsz + 17 * ncc) * 8
+        if t['dsize'] >= exp and (t['dsize'] - exp) % (ncc * 8) == 0:
+            break
     # base6+ restarts append <job> restart_state (nstate cell arrays) after u_adm (restart.cpp)
     if t['dsize'] < exp or (t['dsize'] - exp) % (ncc * 8):
         raise SystemExit(f'data_size {t["dsize"]} != expected {exp} + k x {ncc * 8} (nscal={nscal}?)')

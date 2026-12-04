@@ -130,6 +130,7 @@ add_executable(
         outputs/eventlog.cpp
         outputs/formatted_table.cpp
         outputs/history.cpp
+        outputs/user_reduction.cpp
         outputs/restart.cpp
         outputs/restart_state.cpp
         outputs/spherical_surface.cpp

@@ -1,0 +1,8 @@
+# Stage action C1 (t_p + 50 = 541.1 for P18) of the dx 1/32 science deck: the remnant-only fine cut.
+# User-approved 2026-11-29 (R-291 addendum): from C1 the finest level (1/32) holds the remnant only and the
+# stream drops to 1/16 (L32T's c259 keys; c327 used it from t ~ 1095, C-297). Applied by
+# scripts/apply_stage_keys.py <deck> <this file> at the end of the C1 stage (chain scripts' stage label
+# "keys:<file>"); a restart then passes the edited deck with -i. Lines: <block> <key> = <value>
+problem amr_density_frac_fine = 0.1
+problem amr_deref_frac_fine = 0.03
+problem amr_buffer_fine = 0.5

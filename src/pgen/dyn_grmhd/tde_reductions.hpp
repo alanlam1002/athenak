@@ -10,7 +10,9 @@
 //!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
 //!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota);
 //!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max);
-//!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03).
+//!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03);
+//!   tde_lag      research R-304 P4(a): the remnant's Hill sphere, L1/L2 plane fluxes and masses;
+//!   tde_stream   research R-304 P9(a): the stream's thickness profile H_z(r), bound/unbound.
 //! Off unless such an output block exists. Diagnostic only: everything here READS u0, w0,
 //! the ADM metric and the excision mask (no write to any solution array, no C2P, no
 //! exchange), so the solution is bitwise the same with the outputs on or off.
@@ -43,7 +45,10 @@
 //!    first pass relative to (x_m, v_m) (R-297 item 4: no total-minus-orbit cancellation);
 //!    the residual first moments sum D (x-c), sum D (v-v_c) are output as the correction size.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -62,6 +67,9 @@ struct TDERedParams {
   Real spin_r[3] = {1.0, 2.0, 4.0};   // tde_spin balls (M) about x_m
   Real spin_rhofrac = 1.0e-3;         // tde_spin density region: rho > f rho_max, |x-x_m| < 4 M
   Real ham_rho = -1.0, ham_rexcl = 3.0;   // tde_ham: star rho cut (<0: 1e-3 rho_c), hole radius
+  Real lag_r = 0.0, lag_disc = 2.0, lag_dw = 0.25;   // tde_lag: r_H override, disc/r_H, slab
+  Real stream_rho = 0.0, stream_rexcl = 3.0, stream_rmin = 5.0, stream_rmax = 500.0;
+  Real n0[3] = {0.0, 0.0, 1.0};      // the initial orbit's normal (tde_stream)
 };
 TDERedParams tde_red;
 
@@ -168,6 +176,34 @@ void TDEReductionInit(ParameterInput *pin) {
   tde_red.spin_rhofrac = pin->GetOrAddReal("problem", "red_spin_rhofrac", 1.0e-3);
   tde_red.ham_rho = pin->GetOrAddReal("problem", "red_ham_rho_min", 1.0e-3*tde_red.rhoc);
   tde_red.ham_rexcl = pin->GetOrAddReal("problem", "red_ham_rexcl", 3.0);
+  // R-304 keys: read without GetOrAdd (absent = default; the restart's parameter copy unchanged)
+  auto rd = [&](const char *k, Real d) {
+    return pin->DoesParameterExist("problem", k) ? pin->GetReal("problem", k) : d;
+  };
+  tde_red.lag_r = rd("red_lag_r", 0.0);
+  tde_red.lag_disc = rd("red_lag_disc", 2.0);
+  tde_red.lag_dw = rd("red_lag_dw", 0.25);
+  tde_red.stream_rho = rd("red_stream_rho", 1.0e-8*tde_red.rhoc);
+  tde_red.stream_rexcl = rd("red_stream_rexcl", 3.0);
+  tde_red.stream_rmin = rd("red_stream_rmin", 5.0);
+  tde_red.stream_rmax = rd("red_stream_rmax", 500.0);
+  {  // the initial orbit's normal: (x_s - x_BH) x V at t = 0 from the deck (+z if absent)
+    Real xs[3], V[3], n[3];
+    const char *ax[3] = {"1", "2", "3"};
+    for (int a = 0; a < 3; ++a) {
+      const std::string q = ax[a];
+      xs[a] = (pin->DoesParameterExist("problem", "star_center_x" + q) ?
+               pin->GetReal("problem", "star_center_x" + q) : 0.0)
+            - (pin->DoesParameterExist("cfc", "puncture_x" + q) ?
+               pin->GetReal("cfc", "puncture_x" + q) : 0.0);
+      V[a] = pin->DoesParameterExist("problem", "star_vel_x" + q) ?
+             pin->GetReal("problem", "star_vel_x" + q) : 0.0;
+    }
+    n[0] = xs[1]*V[2] - xs[2]*V[1]; n[1] = xs[2]*V[0] - xs[0]*V[2];
+    n[2] = xs[0]*V[1] - xs[1]*V[0];
+    const Real nn = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+    if (nn > 0.0) for (int a = 0; a < 3; ++a) tde_red.n0[a] = n[a]/nn;
+  }
   {
     const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.677);
     const Real rt = pin->GetOrAddReal("problem", "red_rt", 16.4);
@@ -196,6 +232,33 @@ TDECellAccess TDEAccess(Mesh *pm) {
   a.zr = tde_red.zone_r; a.zrho = tde_red.zone_rho; a.sr = tde_red.sh_r;
   a.srho = tde_red.sh_rho;
   return a;
+}
+
+//! R-302 3(b): an in-run consistency guard against a recurrence of the fixred::ToReal overflow
+//! (C-306): a WARNING on stdout (rank 0; never fatal, no column: the files' formats unchanged)
+//! when a sum that must be >= 0 is negative or two exact sums of the same mass differ by more
+//! than 1e-10 relative.
+void RedWarn(const char *out, const char *what, Real a, Real b, Real t) {
+  if (global_variable::my_rank != 0) return;
+  std::cout << "### WARNING red " << out << " t=" << t << ": " << what << " (" << a << " vs "
+            << b << ")" << std::endl;
+}
+void RedCheckEq(const char *out, const char *what, Real a, Real b, Real t) {
+  const Real sc = std::max(std::fabs(a), std::fabs(b));
+  if (!(std::fabs(a - b) <= 1.0e-10*sc)) RedWarn(out, what, a, b, t);
+}
+void RedCheckNonNeg(const char *out, const std::vector<std::string> &L,
+                    const std::vector<Real> &V, Real t) {
+  for (size_t n = 0; n < L.size() && n < V.size(); ++n) {
+    const std::string &l = L[n];
+    const bool mass = l.rfind("M", 0) == 0 || l.rfind("h", 0) == 0 || l.find("_M") != std::string::npos
+                      || l.rfind("mcum", 0) == 0;
+    if (mass && l.find("Mz") == std::string::npos && l.find("Mw") == std::string::npos
+        && l.find("Mr") == std::string::npos && l.find("MK") == std::string::npos
+        && !(V[n] >= 0.0)) {
+      RedWarn(out, ("negative or NaN mass column " + l).c_str(), V[n], 0.0, t);
+    }
+  }
 }
 
 //! rho_max over the non-excluded cells and, at that cell, x' (3), v (3), K/K0 (exact)
@@ -559,6 +622,19 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
       b[3] = ec < 0 ? -1 : kHoffEc + ec*kHC + cb; w[3] = dm;
     }
   }, h);
+  {  // R-302 3(b): the 1D E histogram's total against an exact FixSum of the same cells
+    Real mref[1];
+    fixred::FixSum<1>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+      t[0] = 0.0;
+      TDECell c; A.Get(m, k, j, i, c);
+      if (!c.ok || c.r < rcut || BinE1(c.E*idE) < 0) return;
+      t[0] = c.D*c.dV;
+    }, mref);
+    Real hs = 0.0, hb = 0.0;
+    for (int b = 0; b < kH1; ++b) { hs += h[b]; hb += h[kHoffEB + b]; }
+    RedCheckEq("tde_dmde", "sum hE != M(r >= rcut)", hs, mref[0], pm->time);
+    if (!(hb <= mref[0]*(1.0 + 1.0e-10))) RedWarn("tde_dmde", "sum hEB > M", hb, mref[0], pm->time);
+  }
   L.clear(); V.clear();
   L.push_back("dE"); V.push_back(tde_red.hist_dE);
   L.push_back("rcut"); V.push_back(rcut);
@@ -653,6 +729,334 @@ void TDESpin(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_S_" + ax[a]); V.push_back(u[7 + a]); }
     for (int a = 0; a < 6; ++a) { L.push_back(p + "I_" + ij[a]); V.push_back(u[10 + a]); }
   }
+}
+
+//------------------------------------------------------------------------------------------
+// The remnant's Hill sphere (shared by tde_lag and tde_stream; research R-304 P4(a), P9(a)).
+// c, v_c: the D-weighted centroid and mean velocity of the local region (|x - x_m| < red_rloc,
+// rho > red_rholoc; tde_moments' pass A, the same arithmetic), d = |c - x_BH|. The mass
+// profile m(<s) about c is one exact pass over log-spaced shells (kHillE edges from
+// kHillR0 to kHillR1 M, plus the inner ball and the outside); the self-consistent Hill
+// radius is the first s with s = d (m(<s)/(3 M_BH))^(1/3), m(<s) linear in s inside a shell
+// (host arithmetic on exact sums: the same bits on every rank). <problem> red_lag_r > 0
+// overrides it. Status: 0 self-consistent, 1 the key, 2 none (no crossing in range or no
+// mass; the plane and exclusion sums are then zero / off). Background-agnostic: x_BH, the
+// hole-frame velocity and E come from TDECell (CFC::BHPosition, padm's alpha/beta/g_dd), so
+// the same code runs on the Kerr (wip/kerr) background; M_BH = pcfc->puncture_mass_.
+constexpr int kHillE = 49;                   // shell edges
+constexpr int kHillN = kHillE + 1;           // [0, e0), [e_{k-1}, e_k) k = 1..48, >= e_48
+constexpr Real kHillR0 = 0.02, kHillR1 = 20.0;
+
+struct TDEHill {
+  Real xm[3], vm[3], rmax, xc[3], vc[3], ML, d, mbh, rH, mH;
+  int status;
+  Real edge[kHillE], mcum[kHillE];   // m(< edge_k)
+};
+
+KOKKOS_INLINE_FUNCTION Real HillEdge(const int k) {
+  return kHillR0*Kokkos::pow(kHillR1/kHillR0, static_cast<Real>(k)/(kHillE - 1));
+}
+
+void TDEHillSphere(Mesh *pm, const TDECellAccess &A, TDEHill &H) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  Real cm[7];
+  TDERhoMaxCell(pmbp, A, H.rmax, cm);
+  for (int a = 0; a < 3; ++a) { H.xm[a] = cm[a]; H.vm[a] = cm[3 + a]; }
+  const Real xm[3] = {cm[0], cm[1], cm[2]}, vm[3] = {cm[3], cm[4], cm[5]};
+  const Real rl2 = tde_red.rloc*tde_red.rloc, rhol = tde_red.rholoc;
+  Real pa[kMomA];
+  fixred::FixSum<kMomA>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kMomA; ++n) t[n] = 0.0;
+    TDECell c; A.Get(m, k, j, i, c);
+    if (!c.ok) return;
+    Real Y[3], d2 = 0.0;
+    for (int a = 0; a < 3; ++a) { Y[a] = c.x[a] - xm[a]; d2 += Y[a]*Y[a]; }
+    if (!(d2 < rl2) || !(c.rho > rhol)) return;
+    const Real dm = c.D*c.dV;
+    t[0] = dm;
+    for (int a = 0; a < 3; ++a) { t[1 + a] = dm*Y[a]; t[4 + a] = dm*(c.v[a] - vm[a]); }
+  }, pa);
+  H.ML = pa[0];
+  Real dd = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    H.xc[a] = xm[a] + (pa[0] > 0.0 ? pa[1 + a]/pa[0] : 0.0);
+    H.vc[a] = vm[a] + (pa[0] > 0.0 ? pa[4 + a]/pa[0] : 0.0);
+    dd += (H.xc[a] - A.xb[a])*(H.xc[a] - A.xb[a]);
+  }
+  H.d = sqrt(dd);
+  H.mbh = (pmbp->pcfc != nullptr) ? pmbp->pcfc->puncture_mass_ : 1.0;
+  const Real xc[3] = {H.xc[0], H.xc[1], H.xc[2]};
+  const Real lr0 = Kokkos::log(kHillR0), dl = Kokkos::log(kHillR1/kHillR0)/(kHillE - 1);
+  Real ms[kHillN];
+  fixred::FixSum<kHillN>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kHillN; ++n) t[n] = 0.0;
+    TDECell c; A.Get(m, k, j, i, c);
+    if (!c.ok) return;
+    Real d2 = 0.0;
+    for (int a = 0; a < 3; ++a) d2 += (c.x[a] - xc[a])*(c.x[a] - xc[a]);
+    const Real s = sqrt(d2);
+    int b;
+    if (s < kHillR0) {
+      b = 0;
+    } else {
+      b = 1 + static_cast<int>(Kokkos::floor((Kokkos::log(s) - lr0)/dl));
+      if (b < 1) b = 1;
+      // the edges are recomputed exactly as HillEdge (the log may round across one)
+      if (b <= kHillE - 1 && s >= HillEdge(b)) b += 1;
+      if (b > 1 && s < HillEdge(b - 1)) b -= 1;
+      if (b > kHillE) b = kHillE;
+    }
+    t[b] = c.D*c.dV;
+  }, ms);
+  Real acc = 0.0;
+  for (int k = 0; k < kHillE; ++k) { acc += ms[k]; H.edge[k] = HillEdge(k); H.mcum[k] = acc; }
+  // the self-consistent root of f(s) = s - d (m(<s)/(3 M_BH))^(1/3)
+  H.status = 2; H.rH = 0.0; H.mH = 0.0;
+  if (tde_red.lag_r > 0.0) {
+    H.status = 1; H.rH = tde_red.lag_r;
+  } else if (H.d > 0.0 && H.mbh > 0.0) {
+    auto f = [&](Real s, Real m) { return s - H.d*std::cbrt(m/(3.0*H.mbh)); };
+    for (int k = 1; k < kHillE; ++k) {
+      const Real s0 = H.edge[k - 1], s1 = H.edge[k], m0 = H.mcum[k - 1], m1 = H.mcum[k];
+      if (!(m1 > 0.0)) continue;
+      if (f(s0, m0) < 0.0 && f(s1, m1) >= 0.0) {
+        Real lo = s0, hi = s1;
+        for (int it = 0; it < 60; ++it) {   // bisection: deterministic
+          const Real mid = 0.5*(lo + hi);
+          const Real mm = m0 + (m1 - m0)*(mid - s0)/(s1 - s0);
+          if (f(mid, mm) < 0.0) lo = mid; else hi = mid;
+        }
+        H.rH = hi; H.status = 0;
+        break;
+      }
+    }
+  }
+  if (H.rH > 0.0) {   // m(< r_H), linear inside the shell
+    if (H.rH < H.edge[0]) {
+      H.mH = H.mcum[0]*H.rH/H.edge[0];
+    } else {
+      H.mH = H.mcum[kHillE - 1];
+      for (int k = 1; k < kHillE; ++k) {
+        if (H.rH < H.edge[k]) {
+          H.mH = H.mcum[k - 1] + (H.mcum[k] - H.mcum[k - 1])*(H.rH - H.edge[k - 1])
+                                  /(H.edge[k] - H.edge[k - 1]);
+          break;
+        }
+      }
+    }
+  }
+}
+
+void HillColumns(const TDECellAccess &A, const TDEHill &H, std::vector<std::string> &L,
+                 std::vector<Real> &V) {
+  const char *ax = "xyz";
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("xBH_") + ax[a]); V.push_back(A.xb[a]); }
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("xm_") + ax[a]); V.push_back(H.xm[a]); }
+  L.push_back("rho_m"); V.push_back(H.rmax);
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("xc_") + ax[a]); V.push_back(H.xc[a]); }
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("vc_") + ax[a]); V.push_back(H.vc[a]); }
+  L.push_back("M_L"); V.push_back(H.ML);
+  L.push_back("d"); V.push_back(H.d);
+  L.push_back("M_BH"); V.push_back(H.mbh);
+  L.push_back("r_H"); V.push_back(H.rH);
+  L.push_back("m_rH"); V.push_back(H.mH);
+  L.push_back("rH_status"); V.push_back(static_cast<Real>(H.status));
+}
+
+//------------------------------------------------------------------------------------------
+// tde_lag (research R-304 P4(a)): the remnant's mass loss through its Lagrange points. The
+// line n = (c - x_BH)/d; planes perpendicular to it at s = (x - c).n = -r_H (L1, towards the
+// hole) and +r_H (L2), each a disc of radius red_lag_disc r_H (default 2) about the line.
+// Thin-slab fluxes (as hist_flux's shells): over the cells with |s - s_p| < red_lag_dw/2
+// (default 0.25 M) inside the disc, u = v - v_c (the hole-frame velocity relative to the
+// remnant's), u_out = u.e_p with e_L1 = -n, e_L2 = +n (away from the remnant):
+//   Fout = sum dm max(u_out, 0)/dw, Fin = sum dm max(-u_out, 0)/dw (rest-mass rates),
+//   FEout, FEin the same weighted by E = -u_t - 1 (the carried specific Killing energy),
+//   M_slab = sum dm in the slab.
+// Masses: M_Hill (|x - c| < r_H), M_beyondL1 (s < -r_H, in the disc cylinder), M_beyondL2
+// (s > r_H, in it), M_beyondL1_all / M_beyondL2_all (the half-spaces, any distance from the line),
+// M_bound_Hill (E < 0 inside r_H). Cumulative transfers are the time integrals of the rates
+// (offline, at the output cadence); d/dt of the beyond-masses is an exact cross-check of the
+// flux columns. Plus m(< edge_k) about c on the Hill shells (the remnant's mass profile).
+constexpr int kLagS = 2*5 + 6;
+
+void TDELag(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  const TDECellAccess A = TDEAccess(pm);
+  TDEHill H;
+  TDEHillSphere(pm, A, H);
+  Real s[kLagS];
+  for (int n = 0; n < kLagS; ++n) s[n] = 0.0;
+  if (H.rH > 0.0 && H.d > 0.0) {
+    Real nh[3];
+    for (int a = 0; a < 3; ++a) nh[a] = (H.xc[a] - A.xb[a])/H.d;
+    const Real xc[3] = {H.xc[0], H.xc[1], H.xc[2]}, vc[3] = {H.vc[0], H.vc[1], H.vc[2]};
+    const Real rH = H.rH, rd2 = (tde_red.lag_disc*H.rH)*(tde_red.lag_disc*H.rH);
+    const Real hw = 0.5*tde_red.lag_dw, idw = 1.0/tde_red.lag_dw;
+    fixred::FixSum<kLagS>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+      for (int n = 0; n < kLagS; ++n) t[n] = 0.0;
+      TDECell c; A.Get(m, k, j, i, c);
+      if (!c.ok) return;
+      Real Y[3], sp = 0.0, un = 0.0, y2 = 0.0;
+      for (int a = 0; a < 3; ++a) {
+        Y[a] = c.x[a] - xc[a]; sp += Y[a]*nh[a]; un += (c.v[a] - vc[a])*nh[a]; y2 += Y[a]*Y[a];
+      }
+      const Real rp2 = y2 - sp*sp;             // squared distance from the line
+      const bool disc = rp2 < rd2;
+      const Real dm = c.D*c.dV;
+      for (int p = 0; p < 2; ++p) {            // p = 0: L1 at -r_H (out = -n), 1: L2 at +r_H
+        const Real sp0 = (p == 0) ? -rH : rH;
+        if (disc && Kokkos::fabs(sp - sp0) < hw) {
+          const Real uo = (p == 0) ? -un : un;
+          Real *u = t + 5*p;
+          if (uo > 0.0) { u[0] = dm*uo*idw; u[2] = dm*c.E*uo*idw; }
+          else          { u[1] = -dm*uo*idw; u[3] = -dm*c.E*uo*idw; }
+          u[4] = dm;
+        }
+      }
+      int n = 10;
+      t[n++] = (y2 < rH*rH) ? dm : 0.0;
+      t[n++] = (disc && sp < -rH) ? dm : 0.0;
+      t[n++] = (disc && sp > rH) ? dm : 0.0;
+      t[n++] = (sp < -rH) ? dm : 0.0;
+      t[n++] = (sp > rH) ? dm : 0.0;
+      t[n++] = (y2 < rH*rH && c.E < 0.0) ? dm : 0.0;
+    }, s);
+  }
+  L.clear(); V.clear();
+  HillColumns(A, H, L, V);
+  L.push_back("dw"); V.push_back(tde_red.lag_dw);
+  L.push_back("disc"); V.push_back(tde_red.lag_disc);
+  const char *pn[2] = {"L1_", "L2_"};
+  const char *qn[5] = {"Fout", "Fin", "FEout", "FEin", "M_slab"};
+  for (int p = 0; p < 2; ++p) for (int q = 0; q < 5; ++q) {
+    L.push_back(std::string(pn[p]) + qn[q]); V.push_back(s[5*p + q]);
+  }
+  const char *mn[6] = {"M_Hill", "M_beyondL1", "M_beyondL2", "M_beyondL1_all",
+                       "M_beyondL2_all", "M_bound_Hill"};
+  for (int q = 0; q < 6; ++q) { L.push_back(mn[q]); V.push_back(s[10 + q]); }
+  for (int k = 0; k < kHillE; ++k) {
+    char buf[32]; std::snprintf(buf, sizeof(buf), "mcum_%.4g", H.edge[k]);
+    L.push_back(buf); V.push_back(H.mcum[k]);
+  }
+}
+
+//------------------------------------------------------------------------------------------
+// tde_stream (research R-304 P9(a)): the debris stream's thickness profile. The cells:
+// not excluded, rho > red_stream_rho (default 1e-8 rho_c), |x - c| >= red_stream_rexcl r_H
+// (default 3; no exclusion when r_H has status 2), r_BH in [red_stream_rmin, red_stream_rmax)
+// (default 5, 500 M) in kStrB log-spaced bins; each class separately: bound (E < 0, E =
+// -u_t - 1 in the hole frame) and unbound. Two plane normals: n0 = the initial orbit's,
+// (x_s - x_BH)(t=0) x V from the deck (<problem> star_center_x*, star_vel_x*; <cfc>
+// puncture_x*), and nL = the selected debris' total L = sum X x S dV (this output's own
+// first pass; n0 if zero). Per bin and class (exact sums):
+//   M, sum dm r, sum dm z0, sum dm z0^2, sum dm zL, sum dm zL^2, sum dm w, sum dm w^2, sum dm K,
+// z0 = X.n0, zL = X.nL; w = X.e_perp, the in-plane (nL) transverse coordinate about the bin's
+// ridge direction e_r = the in-plane part of the bin's mass-weighted mean X (first pass),
+// e_perp = nL x e_r. H_z(r) = sqrt(<z^2> - <z>^2), the transverse width sqrt(<w^2> - <w>^2).
+// Plus per class the masses below r_min and at/above r_max, and the excluded-near-remnant mass.
+// Background-agnostic as tde_lag (the Kerr nodal precession shows as nL drifting from n0).
+constexpr int kStrB = 20, kStrQ = 9;
+constexpr int kStrP1 = 3 + 2*kStrB*3;                // L (3), per class/bin sum dm X (3)
+constexpr int kStrP2 = 2*kStrB*kStrQ + 2*2 + 1;      // + per class M(<rmin), M(>=rmax); M_excl
+
+void TDEStream(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  const TDECellAccess A = TDEAccess(pm);
+  TDEHill H;
+  TDEHillSphere(pm, A, H);
+  const Real xc[3] = {H.xc[0], H.xc[1], H.xc[2]};
+  const Real rex = (H.rH > 0.0) ? tde_red.stream_rexcl*H.rH : 0.0, rex2 = rex*rex;
+  const Real rhos = tde_red.stream_rho;
+  const Real rmin = tde_red.stream_rmin, rmax = tde_red.stream_rmax;
+  const Real lrmin = Kokkos::log(rmin), idl = kStrB/Kokkos::log(rmax/rmin);
+  // the cell's class*kStrB + bin, or -1 (outside the radial range or not selected);
+  // -2 below r_min, -3 at/above r_max (selected), -4 excluded near the remnant
+  auto sel = KOKKOS_LAMBDA(const TDECell &c, int &cls) -> int {
+    cls = (c.E < 0.0) ? 0 : 1;
+    if (!c.ok || !(c.rho > rhos)) return -1;
+    Real d2 = 0.0;
+    for (int a = 0; a < 3; ++a) d2 += (c.x[a] - xc[a])*(c.x[a] - xc[a]);
+    if (d2 < rex2) return -4;
+    if (c.r < rmin) return -2;
+    if (!(c.r < rmax)) return -3;
+    int b = static_cast<int>(Kokkos::floor((Kokkos::log(c.r) - lrmin)*idl));
+    b = b < 0 ? 0 : (b >= kStrB ? kStrB - 1 : b);
+    return cls*kStrB + b;
+  };
+  std::vector<Real> p1;
+  fixred::FixHist<6>(pmbp, kStrP1, KOKKOS_LAMBDA(int m, int k, int j, int i, int *b, Real *w) {
+    for (int q = 0; q < 6; ++q) { b[q] = -1; w[q] = 0.0; }
+    TDECell c; A.Get(m, k, j, i, c);
+    int cls;
+    const int cb = sel(c, cls);
+    if (cb < 0) return;
+    const Real dm = c.D*c.dV;
+    Real l[3], S[3];
+    for (int a = 0; a < 3; ++a) S[a] = c.S[a]*c.dV;
+    Cross(c.X, S, l);
+    for (int a = 0; a < 3; ++a) {
+      b[a] = a; w[a] = l[a];
+      b[3 + a] = 3 + 3*cb + a; w[3 + a] = dm*c.X[a];
+    }
+  }, p1);
+  Real nL[3], n0[3] = {tde_red.n0[0], tde_red.n0[1], tde_red.n0[2]};
+  const Real ln = sqrt(p1[0]*p1[0] + p1[1]*p1[1] + p1[2]*p1[2]);
+  for (int a = 0; a < 3; ++a) nL[a] = (ln > 0.0) ? p1[a]/ln : n0[a];
+  // ridge frames per class/bin: e_perp = nL x (in-plane part of the mean X), normalised
+  Real ep[2*kStrB*3];
+  for (int q = 0; q < 2*kStrB; ++q) {
+    Real x[3], xn = 0.0, e[3], ee = 0.0;
+    for (int a = 0; a < 3; ++a) { x[a] = p1[3 + 3*q + a]; xn += x[a]*nL[a]; }
+    for (int a = 0; a < 3; ++a) x[a] -= xn*nL[a];
+    Cross(nL, x, e);
+    for (int a = 0; a < 3; ++a) ee += e[a]*e[a];
+    ee = sqrt(ee);
+    for (int a = 0; a < 3; ++a) ep[3*q + a] = (ee > 0.0) ? e[a]/ee : 0.0;
+  }
+  std::vector<Real> p2;
+  constexpr int kOff = 2*kStrB*kStrQ;
+  fixred::FixHist<kStrQ>(pmbp, kStrP2, KOKKOS_LAMBDA(int m, int k, int j, int i, int *b, Real *w) {
+    for (int q = 0; q < kStrQ; ++q) { b[q] = -1; w[q] = 0.0; }
+    TDECell c; A.Get(m, k, j, i, c);
+    int cls;
+    const int cb = sel(c, cls);
+    const Real dm = c.D*c.dV;
+    if (cb == -1) return;
+    if (cb == -2) { b[0] = kOff + 2*cls; w[0] = dm; return; }
+    if (cb == -3) { b[0] = kOff + 2*cls + 1; w[0] = dm; return; }
+    if (cb == -4) { b[0] = kOff + 4; w[0] = dm; return; }
+    Real z0 = 0.0, zL = 0.0, wp = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      z0 += c.X[a]*n0[a]; zL += c.X[a]*nL[a]; wp += c.X[a]*ep[3*cb + a];
+    }
+    const Real v[kStrQ] = {dm, dm*c.r, dm*z0, dm*z0*z0, dm*zL, dm*zL*zL, dm*wp, dm*wp*wp, dm*c.K};
+    for (int q = 0; q < kStrQ; ++q) { b[q] = kStrQ*cb + q; w[q] = v[q]; }
+  }, p2);
+  L.clear(); V.clear();
+  HillColumns(A, H, L, V);
+  const char *ax = "xyz";
+  L.push_back("rho_stream"); V.push_back(rhos);
+  L.push_back("r_excl"); V.push_back(rex);
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("n0_") + ax[a]); V.push_back(n0[a]); }
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("nL_") + ax[a]); V.push_back(nL[a]); }
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("Ldeb_") + ax[a]); V.push_back(p1[a]); }
+  const char *cn[2] = {"b", "u"};
+  const char *qn[kStrQ] = {"M", "Mr", "Mz0", "Mz0z0", "MzL", "MzLzL", "Mw", "Mww", "MK"};
+  for (int cl = 0; cl < 2; ++cl) for (int bn = 0; bn < kStrB; ++bn) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s%02d[%.4g,%.4g)_", cn[cl], bn,
+                  rmin*std::pow(rmax/rmin, static_cast<Real>(bn)/kStrB),
+                  rmin*std::pow(rmax/rmin, static_cast<Real>(bn + 1)/kStrB));
+    for (int q = 0; q < kStrQ; ++q) {
+      L.push_back(std::string(buf) + qn[q]); V.push_back(p2[kStrQ*(cl*kStrB + bn) + q]);
+    }
+  }
+  for (int cl = 0; cl < 2; ++cl) {
+    L.push_back(std::string(cn[cl]) + "_M_below_rmin"); V.push_back(p2[kOff + 2*cl]);
+    L.push_back(std::string(cn[cl]) + "_M_above_rmax"); V.push_back(p2[kOff + 2*cl + 1]);
+  }
+  L.push_back("M_excl_remnant"); V.push_back(p2[kOff + 4]);
 }
 
 //------------------------------------------------------------------------------------------
@@ -840,12 +1244,17 @@ void TDEReduction(const std::string &var, std::vector<std::string> &L, std::vect
     TDESpin(L, V, pm);
   } else if (var == "tde_ham") {
     TDEHam(L, V, pm);
+  } else if (var == "tde_lag") {
+    TDELag(L, V, pm);
+  } else if (var == "tde_stream") {
+    TDEStream(L, V, pm);
   } else {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "file_type = red: unknown variable '" << var << "' (tde_moments, "
-              << "tde_tier1, tde_dmde, tde_spin, tde_ham)" << std::endl;
+              << "tde_tier1, tde_dmde, tde_spin, tde_ham, tde_lag, tde_stream)" << std::endl;
     std::exit(EXIT_FAILURE);
   }
+  RedCheckNonNeg(var.c_str(), L, V, pm->time);   // R-302 3(b)
 }
 
 }  // namespace

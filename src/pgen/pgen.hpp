@@ -23,6 +23,12 @@ using UserHistoryFnPtr = void (*)(HistoryData *pdata, Mesh *pm);
 // called by the restart writer (outputs/restart.cpp) before the parameter copy is written:
 // pgen run-time state that a bitwise restart needs goes into pin (C-233)
 using UserRestartSaveFnPtr = void (*)(Mesh *pm, ParameterInput *pin);
+// <outputN> file_type = red (outputs/user_reduction.cpp; R-297/R-298): the pgen's named
+// reduction `variable` -> column labels and values, complete on rank 0 (the function does
+// its own reduction over ranks; the output only writes)
+using UserReductionFnPtr = void (*)(const std::string &variable,
+                                    std::vector<std::string> &labels,
+                                    std::vector<Real> &values, Mesh *pm);
 
 //----------------------------------------------------------------------------------------
 //! \class ProblemGenerator
@@ -57,6 +63,7 @@ class ProblemGenerator {
   UserRefinementFnPtr user_ref_func=nullptr;
   UserHistoryFnPtr user_hist_func=nullptr;
   UserRestartSaveFnPtr user_rst_save_func=nullptr;
+  UserReductionFnPtr user_red_func=nullptr;
 
   // predefined problem generator functions (default test suite)
   void CallProblemGenerator(ParameterInput *pin, bool is_restart);

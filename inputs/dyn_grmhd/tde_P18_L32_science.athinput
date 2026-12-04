@@ -423,3 +423,30 @@ file_type = bin
 variable = mhd_de_diag
 id = dediag_3d
 dt = 12.0   # c198: with prim_3d
+
+# R-297/R-298/R-299 in-run reductions (wip/tde-moments; user 2026-12-03 cadences, 2026-12-04 "the Hamiltonian
+# diagnostic for the rest of the simulations"). file_type = red needs a binary with user_red_func (tde_reductions.hpp).
+<output11>
+file_type = red      # R-297 moments/momenta, H and C frames (0.5 M; 0.25 M for G4, R-299)
+variable = tde_moments
+dt = 0.5
+
+<output12>
+file_type = red      # R-298 Tier 1 scalars
+variable = tde_tier1
+dt = 0.5
+
+<output13>
+file_type = red      # R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota)
+variable = tde_dmde
+dt = 2.0
+
+<output14>
+file_type = red      # R-299 2(b): J_spin in 1/2/4 M balls and rho > 1e-3 rho_max (use rho or 4 M, C-307)
+variable = tde_spin
+dt = 0.5
+
+<output15>
+file_type = red      # C-306: CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat
+variable = tde_ham
+dt = 2.0

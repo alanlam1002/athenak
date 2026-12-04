@@ -28,6 +28,8 @@ RUNS = {
     'c332_P18_dx64': dict(segs=f'{R}/c332_r300/P64', tp=491.1, rp=18.0, dx='1/64', note='R-300, 32^3, 8 nodes; red from t=0 (tde_dmde before C1 corrupt, dropped), tde_ham from C1'),
     'c336_R66': dict(segs=f'{R}/c336_deep/R66', tp=448.25, rp=6.6, dx='1/32', note='deep-encounter test (user 2026-12-04), tde_ham 0.5 M'),
     'c336_R50': dict(segs=f'{R}/c336_deep/R50', tp=448.90, rp=5.0, dx='1/32', note='deep-encounter test (user 2026-12-04), tde_ham 0.5 M'),
+    'c340_P10_dx32': dict(segs=f'{R}/c340_p10/P32', tp=459.8, rp=10.0, dx='1/32', note='R-303 (iii): P10 science deck, 1/32 partner of c340_P10_dx64, 2 nodes'),
+    'c340_P10_dx64': dict(segs=f'{R}/c340_p10/P64', tp=459.8, rp=10.0, dx='1/64', note='R-303 (iii): P10 at dx 1/64 with 32^3 (same tree), 8 nodes'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
     'c203_P10': dict(segs=f'{R}/c203_chain/L32_P10_r82', tp=459.8, rp=10.0, dx='1/32', note='P10 (no red outputs; animation only)'),
 }

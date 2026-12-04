@@ -204,6 +204,181 @@ void KerrAhatImpl(MeshBlockPack *pmbp, const DvceArray5D<Real> &kbg,
   });
 }
 
+//! K-034: the face flux of Dt^2 f = d_i(gt^ij d_j f) through the face between the cells at
+//! offsets s e_d and (s - 1) e_d (s = 0 the lower face, 1 the upper), gt^ij at the face
+//! centre (g, packed xx xy xz yy yz zz): the MG operator's flux (kerr_mg_ops.hpp FluxLoX..Z,
+//! a 19-point stencil) with per-direction spacing. f(di, dj, dk) reads the cell at offset.
+template <class F>
+KOKKOS_INLINE_FUNCTION Real KHamFlux(const F &f, int d, int s, const Real g[6],
+                                     const Real dx[3]) {
+  int a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
+  a[d] = s; b[d] = s - 1;
+  Real fl = g[KSym(d, d)]*(f(a[0], a[1], a[2]) - f(b[0], b[1], b[2]))/dx[d];
+  for (int e = 0; e < 3; ++e) {
+    if (e == d) continue;
+    int ap[3] = {a[0], a[1], a[2]}, am[3] = {a[0], a[1], a[2]};
+    int bp[3] = {b[0], b[1], b[2]}, bm[3] = {b[0], b[1], b[2]};
+    ap[e] += 1; am[e] -= 1; bp[e] += 1; bm[e] -= 1;
+    fl += g[KSym(d, e)]*((f(ap[0], ap[1], ap[2]) - f(am[0], am[1], am[2]))
+                         + (f(bp[0], bp[1], bp[2]) - f(bm[0], bm[1], bm[2])))*0.25/dx[e];
+  }
+  return fl;
+}
+
+//! K-034 (user 2026-12-04): tde_ham's Kerr form. The Kerr psi equation (eq:cpsi,
+//! kerr_mg_ops.hpp KerrPsiRHS) in the residual form about the background psi0, which
+//! satisfies Dt^2 psi0 - (Rt/8) psi0 + Ahat0^2 psi0^-7/8 = 0 analytically:
+//!   H = Dt^2_FD (psi - psi0) - (Rt/8)(psi - psi0) + 2 pi E*/psi
+//!       + (Ahat^2 psi^-7 - Ahat0^2 psi0^-7)/8,
+//! E* = tau + D (densitized by sqrt(det g) = psi^6, det gt = 1), Ahat^2 = gt_ia gt_jb Ahat^ij
+//! Ahat^ab, Dt^2_FD the MG's flux form with gt^ij evaluated pointwise at the face centres
+//! (PointMetric with the psi driver's CoefSource: the same table, hole position kbg_xbh_,
+//! blend and tilt). psi = adm.psi4^(1/4), psi0/Rt/gt/d gt/Ahat0/alpha0 from kbg_. Variants
+//! of Ahat^ij (upper; the flat TDEHam's three):
+//!   X     : the solver's, gt^ia gt^jb psi^2 adm.vK_ab (= Ahat0 + (Lt X));
+//!   Lb    : psi^6 (Lt beta_H)^ij/(2 alpha), beta_H = adm.beta_u - frame_vel_u (the hole frame,
+//!           where gt is static; the xidot drop-out of the flat form does not hold here since
+//!           (Lt v)^ij = gt^ik d_k v^j + gt^jk d_k v^i - v^k d_k gt^ij - 2/3 gt^ij d_k v^k);
+//!   Lb_bg : Lb with (Lt beta0)_FD replaced by its identity 2 alpha0 psi0^-6 Ahat0^ij.
+//!   H_bg  : Dt^2_FD psi0 - (Rt/8) psi0 + Ahat0^2 psi0^-7/8 (the background's discretisation).
+template <int NG>
+void KerrHamImpl(MeshBlockPack *pmbp, const DvceArray5D<Real> &kbg, const kmg::CoefSource cs,
+                 const AthenaTensor<Real, TensorSymm::NONE, 3, 1> &beta0, const Real fvel[3],
+                 DvceArray5D<Real> &q) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  auto &size = pmbp->pmb->mb_size;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  auto &adm = pmbp->padm->adm;
+  auto u0 = pmbp->pmhd->u0;
+  const bool use_exc = pmbp->pcoord->coord_data.bh_excise;
+  auto exc = pmbp->pcoord->excision_floor;
+  const Real fv0 = fvel[0], fv1 = fvel[1], fv2 = fvel[2];
+  par_for("cfc_kerr_ham", DevExeSpace(), 0, pmbp->nmb_thispack-1, ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    const int kq = k - ks, jq = j - js, iq = i - is;
+    if (use_exc && exc(m, k, j, i)) {
+      for (int n = 0; n < CFC::kKerrHamN; ++n) q(m, n, kq, jq, iq) = 0.0;
+      return;
+    }
+    const auto &sz = size.d_view(m);
+    const Real dx[3] = {sz.dx1, sz.dx2, sz.dx3};
+    const Real idx[3] = {1.0/sz.dx1, 1.0/sz.dx2, 1.0/sz.dx3};
+    const Real xc[3] = {CellCenterX(i - is, indcs.nx1, sz.x1min, sz.x1max),
+                        CellCenterX(j - js, indcs.nx2, sz.x2min, sz.x2max),
+                        CellCenterX(k - ks, indcs.nx3, sz.x3min, sz.x3max)};
+    // gt^ij at the six face centres (2d: lower, 2d+1: upper)
+    Real gf[6][6];
+    for (int d = 0; d < 3; ++d) {
+      for (int s = 0; s < 2; ++s) {
+        Real xf[3] = {xc[0], xc[1], xc[2]};
+        xf[d] += (s - 0.5)*dx[d];
+        Real gt[6], dgt[3][6];
+        kmg::PointMetric(cs, xf[0], xf[1], xf[2], gt, gf[2*d + s], dgt);
+      }
+    }
+    auto ps = [&](int di, int dj, int dk) {
+      return Kokkos::pow(adm.psi4(m, k + dk, j + dj, i + di), 0.25);
+    };
+    auto p0 = [&](int di, int dj, int dk) { return kbg(m, kKbgPsi0, k + dk, j + dj, i + di); };
+    auto du = [&](int di, int dj, int dk) { return ps(di, dj, dk) - p0(di, dj, dk); };
+    Real lap = 0.0, lap0 = 0.0;
+    for (int d = 0; d < 3; ++d) {
+      lap += (KHamFlux(du, d, 1, gf[2*d + 1], dx) - KHamFlux(du, d, 0, gf[2*d], dx))*idx[d];
+      lap0 += (KHamFlux(p0, d, 1, gf[2*d + 1], dx) - KHamFlux(p0, d, 0, gf[2*d], dx))*idx[d];
+    }
+    const Real psi = ps(0, 0, 0), pz = p0(0, 0, 0), d0 = psi - pz;
+    const Real r8 = 0.125*kbg(m, kKbgRs, k, j, i);
+    const Real mat = 2.0*M_PI*(u0(m, IEN, k, j, i) + u0(m, IDN, k, j, i))/psi;
+    const Real p2 = psi*psi, p6 = p2*p2*p2, ip7 = 1.0/(p6*psi);
+    const Real pz2 = pz*pz, ip0_7 = 1.0/(pz2*pz2*pz2*pz);
+    const Real al = adm.alpha(m, k, j, i), ia2 = 0.5/al;
+    const Real ap6z = kbg(m, kKbgAlpha0, k, j, i)*pz*ip0_7;   // alpha0 psi0^-6
+    Real gu[3][3], gd[3][3], dg[3][3][3];   // gt^ab, gt_ab, d_c gt_ab
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        gu[a][b] = kbg(m, kKbgGtu + KSym(a, b), k, j, i);
+        gd[a][b] = kbg(m, kKbgGt + KSym(a, b), k, j, i);
+        for (int c = 0; c < 3; ++c) dg[c][a][b] = kbg(m, kKbgDGt + 6*c + KSym(a, b), k, j, i);
+      }
+    }
+    const Real bh[3] = {adm.beta_u(m, 0, k, j, i) - fv0, adm.beta_u(m, 1, k, j, i) - fv1,
+                        adm.beta_u(m, 2, k, j, i) - fv2};
+    Real b0[3], db[3][3], db0[3][3];   // d_a beta^c
+    for (int c = 0; c < 3; ++c) b0[c] = beta0(m, c, k, j, i);
+    for (int a = 0; a < 3; ++a) {
+      for (int c = 0; c < 3; ++c) {
+        db[a][c] = Dx<NG>(a, idx, adm.beta_u, m, c, k, j, i);
+        db0[a][c] = Dx<NG>(a, idx, beta0, m, c, k, j, i);
+      }
+    }
+    const Real dv = db[0][0] + db[1][1] + db[2][2], dv0 = db0[0][0] + db0[1][1] + db0[2][2];
+    // v^k d_k gt_ab for beta_H and beta0
+    Real vdg[3][3], vdg0[3][3];
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        Real s = 0.0, s0 = 0.0;
+        for (int c = 0; c < 3; ++c) { s += bh[c]*dg[c][a][b]; s0 += b0[c]*dg[c][a][b]; }
+        vdg[a][b] = s; vdg0[a][b] = s0;
+      }
+    }
+    Real aX[3][3], aL[3][3], aB[3][3], a0[3][3];
+    for (int p = 0; p < 3; ++p) {
+      for (int r = p; r < 3; ++r) {
+        // (Lt v)^pr; -v^k d_k gt^pr = +gt^pa gt^rb v^k d_k gt_ab
+        Real lb = -2.0/3.0*gu[p][r]*dv, lb0 = -2.0/3.0*gu[p][r]*dv0, xk = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          lb += gu[p][c]*db[c][r] + gu[r][c]*db[c][p];
+          lb0 += gu[p][c]*db0[c][r] + gu[r][c]*db0[c][p];
+        }
+        for (int a = 0; a < 3; ++a) {
+          for (int b = 0; b < 3; ++b) {
+            lb += gu[p][a]*gu[r][b]*vdg[a][b];
+            lb0 += gu[p][a]*gu[r][b]*vdg0[a][b];
+            xk += gu[p][a]*gu[r][b]*adm.vK_dd(m, a, b, k, j, i);
+          }
+        }
+        const Real A0 = kbg(m, kKbgAhu + KSym(p, r), k, j, i);
+        a0[p][r] = a0[r][p] = A0;
+        aX[p][r] = aX[r][p] = p2*xk;
+        aL[p][r] = aL[r][p] = p6*lb*ia2;
+        aB[p][r] = aB[r][p] = p6*(lb - (lb0 - 2.0*ap6z*A0))*ia2;
+      }
+    }
+    // squares with gt_ij: |T|^2 = gt_pa gt_rb T^pr T^ab
+    auto sq = [&](const Real (&s)[3][3], const Real (&t)[3][3]) {
+      Real acc = 0.0;
+      for (int p = 0; p < 3; ++p) {
+        for (int r = 0; r < 3; ++r) {
+          Real lo = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            for (int b = 0; b < 3; ++b) lo += gd[p][a]*gd[r][b]*t[a][b];
+          }
+          acc += s[p][r]*lo;
+        }
+      }
+      return acc;
+    };
+    Real dL[3][3], dB[3][3];
+    for (int p = 0; p < 3; ++p) {
+      for (int r = 0; r < 3; ++r) { dL[p][r] = aL[p][r] - aX[p][r]; dB[p][r] = aB[p][r] - aX[p][r]; }
+    }
+    const Real aX2 = sq(aX, aX), aL2 = sq(aL, aL), aB2 = sq(aB, aB), a02 = sq(a0, a0);
+    const Real bgt = 0.125*a02*ip0_7;
+    const Real lin = lap - r8*d0 + mat - bgt;
+    q(m, 0, kq, jq, iq) = lin + 0.125*aX2*ip7;
+    q(m, 1, kq, jq, iq) = lin + 0.125*aL2*ip7;
+    q(m, 2, kq, jq, iq) = lin + 0.125*aB2*ip7;
+    q(m, 3, kq, jq, iq) = mat;
+    q(m, 4, kq, jq, iq) = sq(dL, dL);
+    q(m, 5, kq, jq, iq) = sq(dB, dB);
+    q(m, 6, kq, jq, iq) = aX2;
+    q(m, 7, kq, jq, iq) = aB2;
+    q(m, 8, kq, jq, iq) = lap0 - r8*pz + bgt;
+    q(m, 9, kq, jq, iq) = 1.0;
+  });
+}
+
 }  // namespace
 
 //----------------------------------------------------------------------------------------
@@ -252,6 +427,8 @@ void CFC::KerrSetup(ParameterInput *pin) {
       pin->GetInteger("mhd", "tau_budget_every") > 0) {
     KerrFatal("<mhd> tau_budget_every is not supported.");
   }
+  // proj/tde C-292 (merged 2026-12-04): its restart load refills the trumpet background
+  if (si_rst_hist_) { KerrFatal("<cfc> solve_interval_extrap_restart is not supported."); }
   if (!pmy_pack->pmesh->three_d) { KerrFatal("needs a 3D mesh."); }
   // D4 (K-004 B4): for a > 0 the mask is the sphere r < max(r_D4, r_f) about bc_center with
   // r_D4 = 0.75 min_theta r_AH, and no lapse test (the Kerr lapse need not fall below
@@ -598,6 +775,28 @@ void CFC::KerrComputeAhat() {
     case 2: KerrAhatImpl<2>(pmy_pack, kbg_, u_p_x, a_dd, a_sq, kerr_da2_); break;
     case 3: KerrAhatImpl<3>(pmy_pack, kbg_, u_p_x, a_dd, a_sq, kerr_da2_); break;
     case 4: KerrAhatImpl<4>(pmy_pack, kbg_, u_p_x, a_dd, a_sq, kerr_da2_); break;
+    default: KerrFatal("needs nghost 2, 3 or 4.");
+  }
+}
+
+//! K-034: tde_ham's Kerr form into q (see cfc.hpp); kbg_ as the metric was assembled with
+void CFC::KerrHamCells(DvceArray5D<Real> &q) {
+  // read-only: never refill here (KerrBgForSources would); an invalid kbg_ gives no cells
+  if (!kbg_valid_ || kbg_.extent_int(0) < pmy_pack->nmb_thispack) {
+    Kokkos::deep_copy(q, 0.0);
+    if (global_variable::my_rank == 0) {
+      std::cout << "### WARNING tde_ham (Kerr): background not valid at t = "
+                << pmy_pack->pmesh->time << "; row is empty" << std::endl;
+    }
+    return;
+  }
+  const DvceArray5D<Real> &bg = kbg_;
+  const kmg::CoefSource cs = pkpsi_->cs_;   // xbh = kbg_xbh_ (KerrRefill)
+  const Real *fv = pmy_pack->padm->frame_vel_u;
+  switch (pmy_pack->pmesh->mb_indcs.ng) {
+    case 2: KerrHamImpl<2>(pmy_pack, bg, cs, beta0_u, fv, q); break;
+    case 3: KerrHamImpl<3>(pmy_pack, bg, cs, beta0_u, fv, q); break;
+    case 4: KerrHamImpl<4>(pmy_pack, bg, cs, beta0_u, fv, q); break;
     default: KerrFatal("needs nghost 2, 3 or 4.");
   }
 }

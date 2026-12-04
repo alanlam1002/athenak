@@ -889,6 +889,12 @@ class CFC {
   bool KerrTilt() const { return kerr_tilt_; }
   const Real *KerrSpinHat() const { return kerr_shat_; }
   const DvceArray5D<Real> &KerrBgForSources();
+  // K-034: tde_ham's Kerr form (tde_reductions.hpp TDEHam). Per interior cell into
+  // q(m, n, k-ks, j-js, i-is): n = 0..8 the flat TDEHam quantities with the Kerr conformal
+  // metric (H_X, H_Lb, H_Lbbg, matter, |dAhat_Lb|^2, |dAhat_Lbbg|^2, |Ahat_X|^2,
+  // |Ahat_Lbbg|^2, H_bg), n = 9 = 1 (not excised) or 0. Read-only on the solution.
+  static constexpr int kKerrHamN = 10;
+  void KerrHamCells(DvceArray5D<Real> &q);
 
   // <problem> star_vel_mode = coordinate (RK-034/K-012; default eulerian = never
   // called, nothing allocated). The problem generator calls EnableCoordVel with the

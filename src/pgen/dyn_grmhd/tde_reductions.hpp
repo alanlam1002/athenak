@@ -10,7 +10,8 @@
 //!   tde_tier1    research R-298 Tier 1: compression/heating, bookkeeping and bound scalars;
 //!   tde_dmde     research R-298 Tier 2 item 4: dM/dE, dM/dE_B, (E, l_z), (E, cos iota);
 //!   tde_spin     research R-299 2(b): J_spin in four regions (balls 1/2/4 M, rho > 1e-3 rho_max);
-//!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03);
+//!   tde_ham      the CFC Hamiltonian constraint with xCFC / kcfc / kcfc_bg Ahat (user 2026-12-03;
+//!                on <cfc> kerr_background its Kerr form, K-034);
 //!   tde_lag      research R-304 P4(a): the remnant's Hill sphere, L1/L2 plane fluxes and masses;
 //!   tde_stream   research R-304 P9(a): the stream's thickness profile H_z(r), bound/unbound.
 //! Off unless such an output block exists. Diagnostic only: everything here READS u0, w0,
@@ -1238,9 +1239,94 @@ void TDEHamImpl(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   V.push_back(static_cast<Real>(pc->cfc_solve_interval_));
 }
 
+//! K-034 (spin code, user 2026-12-04): tde_ham on the Kerr background (<cfc> kerr_background).
+//! The per-cell quantities come from cfc::CFC::KerrHamCells (cfc_kerr.cpp: the Kerr psi
+//! equation -Dt^2 u + (Rt/8) u = rhs in the same residual form, Dt^2 the MG's flux operator
+//! with gt^ij at the face centres, Ahat contracted with gt, (Lt beta_H) with the hole-frame
+//! shift); regions, sums, maxima and the column names are TDEHamImpl's, so the readers of
+//! the flat rows read these unchanged. H_bg now includes -(Rt/8) psi0.
+void TDEHamKerr(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  cfc::CFC *pc = pmbp->pcfc;
+  auto &indcs = pm->mb_indcs;
+  const int nmb = pmbp->nmb_thispack;
+  DvceArray5D<Real> q("tde_ham_kerr", nmb, cfc::CFC::kKerrHamN, indcs.nx3, indcs.nx2,
+                      indcs.nx1);
+  pc->KerrHamCells(q);
+  auto w0 = pmbp->pmhd->w0;
+  auto size = pmbp->pmb->mb_size;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  Real xb[3];
+  pc->BHPosition(pm->time, xb);
+  const Real xb0 = xb[0], xb1 = xb[1], xb2 = xb[2];
+  const Real rho_s = tde_red.ham_rho, r2ex = tde_red.ham_rexcl*tde_red.ham_rexcl;
+  // flags: bit 0 ok (not excised), bit 1 star, bit 2 far (TDEHamAccess::Get's)
+  auto flags = KOKKOS_LAMBDA(int m, int k, int j, int i) -> int {
+    if (q(m, 9, k - ks, j - js, i - is) == 0.0) return 0;
+    const auto &sz = size.d_view(m);
+    const Real x = CellCenterX(i - is, nx1, sz.x1min, sz.x1max) - xb0;
+    const Real y = CellCenterX(j - js, nx2, sz.x2min, sz.x2max) - xb1;
+    const Real z = CellCenterX(k - ks, nx3, sz.x3min, sz.x3max) - xb2;
+    int fl = 1;
+    if (w0(m, IDN, k, j, i) >= rho_s) fl |= 2;
+    if (x*x + y*y + z*z >= r2ex) fl |= 4;
+    return fl;
+  };
+  Real s[kHamN];
+  fixred::FixSum<kHamN>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+    for (int n = 0; n < kHamN; ++n) t[n] = 0.0;
+    const int fl = flags(m, k, j, i);
+    if (!(fl & 1)) return;
+    const int kq = k - ks, jq = j - js, iq = i - is;
+    const auto &sz = size.d_view(m);
+    const Real dV = sz.dx1*sz.dx2*sz.dx3;
+    Real v[kHamQ];
+    v[0] = dV;
+    for (int n = 0; n < 4; ++n) v[1 + n] = q(m, n, kq, jq, iq)*q(m, n, kq, jq, iq)*dV;
+    for (int n = 4; n < 8; ++n) v[1 + n] = q(m, n, kq, jq, iq)*dV;
+    const bool in[kHamR] = {(fl & 2) != 0, (fl & 4) != 0, true};
+    for (int r = 0; r < kHamR; ++r) {
+      if (!in[r]) continue;
+      for (int n = 0; n < kHamQ; ++n) t[r*kHamQ + n] = v[n];
+    }
+    if (fl & 4) t[kHamR*kHamQ] = q(m, 8, kq, jq, iq)*q(m, 8, kq, jq, iq)*dV;
+  }, s);
+  Real mx[4];
+  int64_t key;
+  const int qi[2] = {0, 2}, rb[2] = {2, 4};
+  for (int a = 0; a < 2; ++a) {
+    for (int b = 0; b < 2; ++b) {
+      const int qq = qi[a], rr = rb[b];
+      fixred::ArgMax(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        const int fl = flags(m, k, j, i);
+        return ((fl & 1) && (fl & rr)) ? Kokkos::fabs(q(m, qq, k - ks, j - js, i - is))
+                                       : -Kokkos::Experimental::infinity<Real>::value;
+      }, mx[2*a + b], key);
+    }
+  }
+  const char *rn[kHamR] = {"star", "far", "all"};
+  const char *qn[kHamQ] = {"V", "HX", "HLb", "HLbbg", "matter", "dAhat_Lb", "dAhat_Lbbg",
+                           "AhatX", "AhatLbbg"};
+  for (int r = 0; r < kHamR; ++r) {
+    const Real vol = s[r*kHamQ];
+    for (int n = 0; n < kHamQ; ++n) {
+      L.push_back(std::string(n == 0 ? "" : "L2_") + qn[n] + "_" + rn[r]);
+      V.push_back(n == 0 ? vol : (vol > 0.0 ? std::sqrt(s[r*kHamQ + n]/vol) : 0.0));
+    }
+  }
+  L.push_back("L2_Hbg_far");
+  V.push_back(s[kHamQ] > 0.0 ? std::sqrt(s[kHamR*kHamQ]/s[kHamQ]) : 0.0);
+  const char *mn[4] = {"max_HX_star", "max_HX_far", "max_HLbbg_star", "max_HLbbg_far"};
+  for (int a = 0; a < 4; ++a) { L.push_back(mn[a]); V.push_back(mx[a] > 0.0 ? mx[a] : 0.0); }
+  L.push_back("cfc_solve_interval");
+  V.push_back(static_cast<Real>(pc->cfc_solve_interval_));
+}
+
 void TDEHam(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   L.clear(); V.clear();
   if (pm->pmb_pack->pcfc == nullptr) return;
+  if (pm->pmb_pack->pcfc->KerrOn()) { TDEHamKerr(L, V, pm); return; }   // K-034
   switch (pm->mb_indcs.ng) {   // the FD order of the shift derivatives = the ghost width
     case 2: TDEHamImpl<2>(L, V, pm); break;
     case 3: TDEHamImpl<3>(L, V, pm); break;

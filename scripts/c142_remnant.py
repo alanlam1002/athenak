@@ -32,6 +32,7 @@ import tde_dmde as T   # noqa: E402
 
 GAM = 5.0 / 3.0
 K0 = 1.2346626297e-2
+RHOC = 3.24e-4   # B.1 central density (K-036's density bands)
 MSTAR = 7.47e-5
 MBH = 1.0
 EDGES = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.25, 1.5, 2.0, 3.0])
@@ -94,6 +95,11 @@ def analyze(c, lab, tp, rp=None):
     I_rem = float((dM[sel] * Rp2[sel]).sum())
     Jb = I_rem * np.sqrt(Mb / R90**3) if R90 > 0 else np.nan
     row.update(I_rem=I_rem / MSTAR, R90=R90, J_breakup=Jb / MSTAR, J_over_breakup=float(np.linalg.norm(J)) / Jb)
+    # K-036 (spin session): the bound set's mean K/K0 - 1 is dominated by < 0.4% of its mass at rho < 1e-3 rho_c (the
+    # star's resolution-dependent envelope); quote the heating over rho >= 1e-3 rho_c (and 0.1 rho_c) instead
+    for f, nm in ((1e-3, 'K_rem_rho1e-3'), (0.1, 'K_rem_rho0.1')):
+        dd = sel & (c['rho'] >= f * RHOC)
+        row[nm] = float(np.average(k[dd], weights=dM[dd])) if dd.any() else np.nan
     om_p = np.nan
     if rp is not None:
         om_p = np.sqrt(2.0 * rp**2 / (rp - 2.0)) * (1.0 - 2.0 / rp) / rp**2

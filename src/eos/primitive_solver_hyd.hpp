@@ -355,8 +355,21 @@ class PrimitiveSolverHydro {
 
     // FIXME(JMF): We can short-circuit the primitive solve if FOFC is already enabled
     // due to a maximum principle violation.
+    //
+    // Launched as a parallel_for, with the C2P failures counted by an atomic add into a
+    // one-element device View, NOT as a parallel_reduce. This functor captures the
+    // primitive solver, the EOS and the ADM views by value and is ~2.4 kB; Kokkos-SYCL
+    // passes functors that large through a device copy instead of as kernel arguments.
+    // On Intel PVC, that indirect launch combined with parallel_reduce returned
+    // non-deterministic results for single cells (different w0/temperature from
+    // bitwise-identical inputs, ~1e-4 per call on a 12-rank C4-NR run); removing the
+    // reduction cures it with bitwise-unchanged results. Each cell is independent, so
+    // the error count is the only quantity that crosses cells, and an integer atomic
+    // add is order-independent. Do not turn this back into a parallel_reduce.
     int count_errs=0;
-    auto c2p_fn_ = KOKKOS_LAMBDA(const int &idx, int &sumerrs) {
+    DvceArray1D<int> c2p_errs("pshyd_c2p_errs", 1);
+    Kokkos::parallel_for("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+    KOKKOS_LAMBDA(const int &idx) {
       int m = (idx)/nkji;
       int k = (idx - m*nkji)/nji;
       int j = (idx - m*nkji - k*nji)/ni;
@@ -452,8 +465,12 @@ class PrimitiveSolverHydro {
       if (result.error != Primitive::Error::SUCCESS && floors_only) {
         fofc_(m,k,j,i) = true;
       } else if (!floors_only) {
-        if (result.error != Primitive::Error::SUCCESS && (nerrs_ + sumerrs < errcap_)) {
-          sumerrs++;
+        // Number of failures this call before this cell; only the first errcap_
+        // failures on the rank are reported.
+        const int nprev = (result.error != Primitive::Error::SUCCESS) ?
+                          Kokkos::atomic_fetch_add(&c2p_errs(0), 1) : 0;
+        if (result.error != Primitive::Error::SUCCESS && (nerrs_ + nprev < errcap_)) {
+          const int sumerrs = nprev + 1;
           // Find out where the point went bad and report a bunch of information about it.
           Real &x1min = size.d_view(m).x1min;
           Real &x1max = size.d_view(m).x1max;
@@ -559,17 +576,11 @@ class PrimitiveSolverHydro {
           }
         }
       }
-    };
-    {
-      static bool c2p_size_printed_ = false;   // cfc_opt diagnostic (S-015 B)
-      if (!c2p_size_printed_ && global_variable::my_rank == 0) {
-        std::cout << "CFCOPT pshyd_c2p functor bytes " << sizeof(c2p_fn_)
-                  << " (Kokkos-SYCL indirect launch if >= 1800)" << std::endl;
-        c2p_size_printed_ = true;
-      }
-    }
-    Kokkos::parallel_reduce("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
-                            c2p_fn_, Kokkos::Sum<int>(count_errs));
+    });
+    // The copy back also waits for the kernel, as the blocking reduction did. Count only
+    // the reported failures, as the reduction did: nerrs saturates at errcap.
+    auto h_c2p_errs = Kokkos::create_mirror_view_and_copy(HostMemSpace(), c2p_errs);
+    count_errs = std::min(h_c2p_errs(0), std::max(errcap_ - nerrs_, 0));
 
     if (floors_only) {
       ps.GetEOSMutable().SetPrimitiveFloorFailure(prim_failure);

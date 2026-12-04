@@ -463,3 +463,8 @@ dt = 0.5
 file_type = red      # R-304 P9(a)
 variable = tde_stream
 dt = 2.0
+
+<output18>
+file_type = red      # R-302 6(b)/R-304 P5: J_spin in rho > 1e-2 and 1e-1 rho_max within 4 M (the remnant's body)
+variable = tde_spin_core
+dt = 0.5

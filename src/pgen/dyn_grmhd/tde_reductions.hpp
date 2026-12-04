@@ -867,25 +867,29 @@ void HillColumns(const TDECellAccess &A, const TDEHill &H, std::vector<std::stri
 // tde_lag (research R-304 P4(a)): the remnant's mass loss through its Lagrange points. The
 // line n = (c - x_BH)/d; planes perpendicular to it at s = (x - c).n = -r_H (L1, towards the
 // hole) and +r_H (L2), each a disc of radius red_lag_disc r_H (default 2) about the line.
+// The planes co-rotate with the hole-remnant line (the Roche frame): a point Y = x - c of a
+// plane moves with v_c + Omega x Y, Omega = (X_c x v_c)/d^2 (X_c = c - x_BH; v hole-frame).
 // Thin-slab fluxes (as hist_flux's shells): over the cells with |s - s_p| < red_lag_dw/2
-// (default 0.25 M) inside the disc, u = v - v_c (the hole-frame velocity relative to the
-// remnant's), u_out = u.e_p with e_L1 = -n, e_L2 = +n (away from the remnant):
-//   Fout = sum dm max(u_out, 0)/dw, Fin = sum dm max(-u_out, 0)/dw (rest-mass rates),
+// (default 0.25 M), u = v - v_c - Omega x Y (the velocity relative to the moving plane; c341:
+// without the rotation term the plane's sweep, ~Omega 2 r_H, exceeds the remnant's escape
+// speed), u_out = u.e_p with e_L1 = -n, e_L2 = +n (away from the remnant):
+//   Fout = sum dm max(u_out, 0)/dw, Fin = sum dm max(-u_out, 0)/dw (rest-mass rates) in the disc,
 //   FEout, FEin the same weighted by E = -u_t - 1 (the carried specific Killing energy),
-//   M_slab = sum dm in the slab.
+//   M_slab = sum dm in the slab (disc); Fout_all, Fin_all, M_slab_all over the whole plane.
 // Masses: M_Hill (|x - c| < r_H), M_beyondL1 (s < -r_H, in the disc cylinder), M_beyondL2
 // (s > r_H, in it), M_beyondL1_all / M_beyondL2_all (the half-spaces, any distance from the line),
-// M_bound_Hill (E < 0 inside r_H). Cumulative transfers are the time integrals of the rates
-// (offline, at the output cadence); d/dt of the beyond-masses is an exact cross-check of the
-// flux columns. Plus m(< edge_k) about c on the Hill shells (the remnant's mass profile).
-constexpr int kLagS = 2*5 + 6;
+// M_bound_Hill (E < 0 inside r_H), M_between (|s| < r_H in the cylinder). Cumulative transfers
+// are the time integrals of the rates (offline, at the output cadence). Closure check
+// (offline): d/dt M_beyondLp_all = Fout_all - Fin_all - (M_slab_all/dw) dr_H/dt (the plane's
+// own drift along n), to the thin-slab error. Plus m(< edge_k) about c on the Hill shells.
+constexpr int kLagQ = 8, kLagS = 2*kLagQ + 7;
 
 void TDELag(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
   const TDECellAccess A = TDEAccess(pm);
   TDEHill H;
   TDEHillSphere(pm, A, H);
-  Real s[kLagS];
+  Real s[kLagS], Om[3] = {0.0, 0.0, 0.0};
   for (int n = 0; n < kLagS; ++n) s[n] = 0.0;
   if (H.rH > 0.0 && H.d > 0.0) {
     Real nh[3];
@@ -893,48 +897,61 @@ void TDELag(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     const Real xc[3] = {H.xc[0], H.xc[1], H.xc[2]}, vc[3] = {H.vc[0], H.vc[1], H.vc[2]};
     const Real rH = H.rH, rd2 = (tde_red.lag_disc*H.rH)*(tde_red.lag_disc*H.rH);
     const Real hw = 0.5*tde_red.lag_dw, idw = 1.0/tde_red.lag_dw;
+    Real Xc[3];
+    for (int a = 0; a < 3; ++a) Xc[a] = H.xc[a] - A.xb[a];
+    Cross(Xc, H.vc, Om);
+    for (int a = 0; a < 3; ++a) Om[a] /= H.d*H.d;
     fixred::FixSum<kLagS>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
       for (int n = 0; n < kLagS; ++n) t[n] = 0.0;
       TDECell c; A.Get(m, k, j, i, c);
       if (!c.ok) return;
-      Real Y[3], sp = 0.0, un = 0.0, y2 = 0.0;
+      Real Y[3], wY[3], sp = 0.0, un = 0.0, y2 = 0.0;
+      for (int a = 0; a < 3; ++a) Y[a] = c.x[a] - xc[a];
+      Cross(Om, Y, wY);
       for (int a = 0; a < 3; ++a) {
-        Y[a] = c.x[a] - xc[a]; sp += Y[a]*nh[a]; un += (c.v[a] - vc[a])*nh[a]; y2 += Y[a]*Y[a];
+        sp += Y[a]*nh[a]; un += (c.v[a] - vc[a] - wY[a])*nh[a]; y2 += Y[a]*Y[a];
       }
       const Real rp2 = y2 - sp*sp;             // squared distance from the line
       const bool disc = rp2 < rd2;
       const Real dm = c.D*c.dV;
       for (int p = 0; p < 2; ++p) {            // p = 0: L1 at -r_H (out = -n), 1: L2 at +r_H
         const Real sp0 = (p == 0) ? -rH : rH;
-        if (disc && Kokkos::fabs(sp - sp0) < hw) {
+        if (Kokkos::fabs(sp - sp0) < hw) {
           const Real uo = (p == 0) ? -un : un;
-          Real *u = t + 5*p;
-          if (uo > 0.0) { u[0] = dm*uo*idw; u[2] = dm*c.E*uo*idw; }
-          else          { u[1] = -dm*uo*idw; u[3] = -dm*c.E*uo*idw; }
-          u[4] = dm;
+          Real *u = t + kLagQ*p;
+          if (uo > 0.0) u[5] = dm*uo*idw; else u[6] = -dm*uo*idw;
+          u[7] = dm;
+          if (disc) {
+            if (uo > 0.0) { u[0] = dm*uo*idw; u[2] = dm*c.E*uo*idw; }
+            else          { u[1] = -dm*uo*idw; u[3] = -dm*c.E*uo*idw; }
+            u[4] = dm;
+          }
         }
       }
-      int n = 10;
+      int n = 2*kLagQ;
       t[n++] = (y2 < rH*rH) ? dm : 0.0;
       t[n++] = (disc && sp < -rH) ? dm : 0.0;
       t[n++] = (disc && sp > rH) ? dm : 0.0;
       t[n++] = (sp < -rH) ? dm : 0.0;
       t[n++] = (sp > rH) ? dm : 0.0;
       t[n++] = (y2 < rH*rH && c.E < 0.0) ? dm : 0.0;
+      t[n++] = (disc && Kokkos::fabs(sp) < rH) ? dm : 0.0;
     }, s);
   }
   L.clear(); V.clear();
   HillColumns(A, H, L, V);
   L.push_back("dw"); V.push_back(tde_red.lag_dw);
   L.push_back("disc"); V.push_back(tde_red.lag_disc);
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("Omega_") + "xyz"[a]); V.push_back(Om[a]); }
   const char *pn[2] = {"L1_", "L2_"};
-  const char *qn[5] = {"Fout", "Fin", "FEout", "FEin", "M_slab"};
-  for (int p = 0; p < 2; ++p) for (int q = 0; q < 5; ++q) {
-    L.push_back(std::string(pn[p]) + qn[q]); V.push_back(s[5*p + q]);
+  const char *qn[kLagQ] = {"Fout", "Fin", "FEout", "FEin", "M_slab", "Fout_all", "Fin_all",
+                           "M_slab_all"};
+  for (int p = 0; p < 2; ++p) for (int q = 0; q < kLagQ; ++q) {
+    L.push_back(std::string(pn[p]) + qn[q]); V.push_back(s[kLagQ*p + q]);
   }
-  const char *mn[6] = {"M_Hill", "M_beyondL1", "M_beyondL2", "M_beyondL1_all",
-                       "M_beyondL2_all", "M_bound_Hill"};
-  for (int q = 0; q < 6; ++q) { L.push_back(mn[q]); V.push_back(s[10 + q]); }
+  const char *mn[7] = {"M_Hill", "M_beyondL1", "M_beyondL2", "M_beyondL1_all",
+                       "M_beyondL2_all", "M_bound_Hill", "M_between"};
+  for (int q = 0; q < 7; ++q) { L.push_back(mn[q]); V.push_back(s[2*kLagQ + q]); }
   for (int k = 0; k < kHillE; ++k) {
     char buf[32]; std::snprintf(buf, sizeof(buf), "mcum_%.4g", H.edge[k]);
     L.push_back(buf); V.push_back(H.mcum[k]);

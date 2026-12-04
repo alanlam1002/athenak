@@ -287,9 +287,9 @@ void Z4c::WaveExtr(MeshBlockPack *pmbp) {
       outFile.open(filename, std::ios::out | std::ios::app);
       outFile2.open(filename2, std::ios::out | std::ios::app);
 
-      // first append time
-      outFile << pmbp->pmesh->time << "\t";
-      outFile2 << pmbp->pmesh->time << "\t";
+      // first append time, at full double precision (D-034, %.17g)
+      outFile << std::setprecision(17) << pmbp->pmesh->time << "\t";
+      outFile2 << std::setprecision(17) << pmbp->pmesh->time << "\t";
 
       // append waveform
       for (int l = 2; l < lmax+1; ++l) {

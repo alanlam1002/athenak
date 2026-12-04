@@ -158,6 +158,22 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
   pbval_ep->InitializeBuffers(3);
   pbval_ep2 = new MeshBoundaryValuesFC(pp, pin);
   pbval_ep2->InitializeBuffers(3);
+  if (params.Offset()) {
+    pbval_doff = new MeshBoundaryValuesCC(pp, pin, false);
+    pbval_doff->InitializeBuffers(3);
+  }
+  if (params.fb != FBMode::none) {
+    // TEMPORARY F-B prototype: same-level exchange only (DG-1 meshes are uniform)
+    if (multilevel) {
+      Fatal(__LINE__, "<mhd> resistive_fb_test (test-only F-B prototype) supports a "
+            "uniform mesh only");
+    }
+    const int nfb = (params.fb == FBMode::full)
+                    ? kNWORK + pp->pmhd->nmhd + pp->pmhd->nscalars + 1 : kWS + 1;
+    Kokkos::realloc(fbbuf, nmb, nfb, n3, n2, n1);
+    pbval_fb = new MeshBoundaryValuesCC(pp, pin, false);
+    pbval_fb->InitializeBuffers(nfb);
+  }
 
   if (multilevel) {
     int nc1 = indcs.cnx1 + 2*indcs.ng;
@@ -166,6 +182,7 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     Kokkos::realloc(coarse_e0.x1f, nmb, nc3, nc2, nc1+1);
     Kokkos::realloc(coarse_e0.x2f, nmb, nc3, nc2+1, nc1);
     Kokkos::realloc(coarse_e0.x3f, nmb, nc3+1, nc2, nc1);
+    if (params.Offset()) Kokkos::realloc(coarse_doff, nmb, 3, nc3, nc2, nc1);
     // e0 is LayoutRight (nmb,n3,n2,n1[+1]): the same memory read as (nmb,1,n3,n2,n1[+1])
     e0_alias.x1f = DvceArray5D<Real>(e0.x1f.data(), nmb, 1, n3, n2, n1+1);
     e0_alias.x2f = DvceArray5D<Real>(e0.x2f.data(), nmb, 1, n3, n2+1, n1);
@@ -182,6 +199,8 @@ ResistiveDynGR::~ResistiveDynGR() {
   delete pbval_ei;
   delete pbval_ep;
   delete pbval_ep2;
+  delete pbval_doff;
+  delete pbval_fb;
   for (int r = 0; r < kNSync; ++r) delete psync[r];
 }
 
@@ -427,6 +446,133 @@ void ResistiveDynGR::ExchangeEBlocking() {
     Fatal(__LINE__, "resistive: blocking E~ exchange did not complete");
   }
   ApplyBCsE(nullptr, 0);
+}
+
+//----------------------------------------------------------------------------------------
+//! F-A (07 v2.14 §4.1 item F): ghost dE_c from the neighbours' active cells, so every
+//! copy of a cell carries the same offset (blocking; called inside ResistiveC2P on all
+//! ranks at the same points). SMR: restrict, exchange, prolongate as for U.
+
+void ResistiveDynGR::ExchangeDoffBlocking() {
+  if (multilevel) pmy_pack->pmesh->pmr->RestrictCC(doff, coarse_doff);
+  pbval_doff->InitRecv(3);
+  pbval_doff->PackAndSendCC(doff, coarse_doff);
+  pbval_doff->ClearSend();
+  pbval_doff->ClearRecv();
+  TaskStatus ts = pbval_doff->RecvAndUnpackCC(doff, coarse_doff);
+  if (ts != TaskStatus::complete) {
+    Fatal(__LINE__, "resistive: blocking dE_c exchange did not complete");
+  }
+  const bool periodic = pmy_pack->pmesh->strictly_periodic;
+  if (multilevel) {
+    pbval_doff->FillCoarseInBndryCC(doff, coarse_doff);
+    if (!periodic) DoffBCs(coarse_doff, true);
+    pbval_doff->ProlongateCC(doff, coarse_doff);
+  }
+  if (!periodic) DoffBCs(doff, false);
+}
+
+//----------------------------------------------------------------------------------------
+//! Physical BCs of the cell vector dE_c: reflect mirrors it and flips the normal
+//! component (as E~ under BFieldBCs); every other physical boundary copies the nearest
+//! active cell. Same x1 -> x2 -> x3 order as the hydro BCs (corners filled last).
+
+void ResistiveDynGR::DoffBCs(const DvceArray5D<Real> &a, bool coarse) {
+  auto *pm = pmy_pack->pmesh;
+  auto &indcs = pm->mb_indcs;
+  const int ng = indcs.ng;
+  const int nx1 = coarse ? indcs.cnx1 : indcs.nx1;
+  const int nx2 = coarse ? indcs.cnx2 : indcs.nx2;
+  const int nx3 = coarse ? indcs.cnx3 : indcs.nx3;
+  const int n1 = nx1 + 2*ng;
+  const int n2 = (nx2 > 1) ? nx2 + 2*ng : 1;
+  const int n3 = (nx3 > 1) ? nx3 + 2*ng : 1;
+  const int lo[3] = {ng, (nx2 > 1) ? ng : 0, (nx3 > 1) ? ng : 0};
+  const int hi[3] = {ng + nx1 - 1, lo[1] + nx2 - 1, lo[2] + nx3 - 1};
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  auto bcs = pmy_pack->pmb->mb_bcs;
+  auto aa = a;
+  const int nd = pm->three_d ? 3 : (pm->multi_d ? 2 : 1);
+  for (int d = 0; d < nd; ++d) {
+    const BoundaryFlag mlo = pm->mesh_bcs[2*d], mhi = pm->mesh_bcs[2*d + 1];
+    auto per = [](BoundaryFlag f) {
+      return f == BoundaryFlag::periodic || f == BoundaryFlag::shear_periodic;
+    };
+    if (per(mlo) && per(mhi)) continue;
+    const int na = (d == 2) ? n2 : n3, nb = (d == 0) ? n2 : n1;
+    const int l = lo[d], h = hi[d];
+    par_for("resist_doffbc", DevExeSpace(), 0, nmb1, 0, na-1, 0, nb-1,
+    KOKKOS_LAMBDA(int m, int p, int q) {
+      for (int side = 0; side < 2; ++side) {
+        const BoundaryFlag f = bcs.d_view(m, 2*d + side);
+        if (f == BoundaryFlag::block || f == BoundaryFlag::periodic ||
+            f == BoundaryFlag::shear_periodic || f == BoundaryFlag::undef) continue;
+        const bool refl = (f == BoundaryFlag::reflect);
+        for (int g = 0; g < ng; ++g) {
+          const int ig = (side == 0) ? l - g - 1 : h + g + 1;
+          const int ia = refl ? ((side == 0) ? l + g : h - g) : ((side == 0) ? l : h);
+          for (int n = 0; n < 3; ++n) {
+            Real v;
+            if (d == 0) {
+              v = aa(m, n, p, q, ia);
+            } else if (d == 1) {
+              v = aa(m, n, p, ia, q);
+            } else {
+              v = aa(m, n, ia, p, q);
+            }
+            if (refl && n == d) v = -v;
+            if (d == 0) {
+              aa(m, n, p, q, ig) = v;
+            } else if (d == 1) {
+              aa(m, n, p, ig, q) = v;
+            } else {
+              aa(m, n, ig, p, q) = v;
+            }
+          }
+        }
+      }
+    });
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! TEMPORARY F-B prototype (resistive_fb_test): after the cell solves, overwrite the
+//! ghost copies of the cell-solve outputs with the neighbours' active values (uniform
+//! mesh; physical-boundary ghosts keep their own solve). cwork: kWU, kWR, kWB, kWS;
+//! full: all of cwork, w0 and the temperature.
+
+void ResistiveDynGR::ExchangeFBBlocking(const DvceArray5D<Real> &w0,
+                                        const DvceArray5D<Real> &temp) {
+  const bool full = (params.fb == FBMode::full);
+  const int ncw = full ? static_cast<int>(kNWORK) : static_cast<int>(kWS) + 1;
+  const int nw = full ? w0.extent_int(1) : 0;
+  const int nfb = fbbuf.extent_int(1);
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int n3 = cwork.extent_int(2), n2 = cwork.extent_int(3), n1 = cwork.extent_int(4);
+  auto buf = fbbuf;
+  auto cw = cwork;
+  auto w0_ = w0;
+  auto t_ = temp;
+  par_for("resist_fb_pack", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    for (int n = 0; n < ncw; ++n) buf(m, n, k, j, i) = cw(m, n, k, j, i);
+    for (int n = 0; n < nw; ++n) buf(m, ncw + n, k, j, i) = w0_(m, n, k, j, i);
+    if (full) buf(m, nfb - 1, k, j, i) = t_(m, 0, k, j, i);
+  });
+  pbval_fb->InitRecv(nfb);
+  pbval_fb->PackAndSendCC(fbbuf, coarse_fbbuf);
+  pbval_fb->ClearSend();
+  pbval_fb->ClearRecv();
+  TaskStatus ts = pbval_fb->RecvAndUnpackCC(fbbuf, coarse_fbbuf);
+  if (ts != TaskStatus::complete) {
+    Fatal(__LINE__, "resistive: blocking F-B exchange did not complete");
+  }
+  par_for("resist_fb_unpack", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    for (int n = 0; n < ncw; ++n) cw(m, n, k, j, i) = buf(m, n, k, j, i);
+    for (int n = 0; n < nw; ++n) w0_(m, n, k, j, i) = buf(m, ncw + n, k, j, i);
+    if (full) t_(m, 0, k, j, i) = buf(m, nfb - 1, k, j, i);
+  });
 }
 
 //----------------------------------------------------------------------------------------

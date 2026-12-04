@@ -703,6 +703,10 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitSolve(Driver *pdriver,
     }
   });
   if (dorfail) presist->WriteRFail(ncyc + 1, istage);
+  // TEMPORARY F-B prototype (resistive_fb_test): ghost cell-solve outputs from the owner
+  if (presist->params.fb != resistive::FBMode::none) {
+    presist->ExchangeFBBlocking(w0_, temp_);
+  }
 
   auto rs = pdriver->impl_src_e;
   const int s = istage - 1;
@@ -824,6 +828,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
         Es[a] = cw(m, resistive::kWE + a, k, j, i);
       }
       if (doffon) {
+        // F-A (07 v2.14 §4.1 item F): active cells only; ghosts come from the exchange
+        if (i < is || i > ie || j < js || j > je || k < ks || k > ke) return;
         for (int a = 0; a < 3; ++a) doff_(m, a, k, j, i) = sfailed ? 0.0 : Es[a] - Ef[a];
         return;
       }
@@ -843,6 +849,10 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
       }
     });
   }
+
+  // F-A: every copy of a cell carries its owner's dE_c (also syncs the pgen/restart
+  // values at the stage-0 call)
+  if (doffon) presist->ExchangeDoffBlocking();
 
   if (presist->Probing() && pstage >= 0) {
     // 07 v2.10 §3.2.5: c2p input (totals, solve flags and E, E~, dE_c) to log the

@@ -86,6 +86,18 @@ class ResistiveDynGR {
   // dE_c = E_solve - FaceAvg(E~)/sqrt(gamma) (undensitised), set at the c2p after each
   // cell solve, restarted; (nmb, 3, n3, n2, n1)
   DvceArray5D<Real> doff;
+  // 07 v2.14 §4.1 item F, F-A: dE_c is set on active cells only and the ghosts are
+  // filled by a blocking same-level/SMR exchange (+ physical BCs) before each c2p
+  MeshBoundaryValuesCC *pbval_doff = nullptr;
+  DvceArray5D<Real> coarse_doff = DvceArray5D<Real>("resist_cdoff", 1, 1, 1, 1, 1);
+  void ExchangeDoffBlocking();
+  // TEMPORARY test-only F-B prototype (resistive_fb_test, proposal
+  // 2026-12-02-code-fb-cwork-exchange): blocking same-level exchange between the cell
+  // and the face solves of cwork kWU..kWS (cwork) or cwork + w0 + temperature (full)
+  MeshBoundaryValuesCC *pbval_fb = nullptr;
+  DvceArray5D<Real> fbbuf = DvceArray5D<Real>("resist_fbbuf", 1, 1, 1, 1, 1);
+  DvceArray5D<Real> coarse_fbbuf = DvceArray5D<Real>("resist_cfbbuf", 1, 1, 1, 1, 1);
+  void ExchangeFBBlocking(const DvceArray5D<Real> &w0, const DvceArray5D<Real> &temp);
   // resistive_d4 = resplit only: cumulative volume-integrated EM energy change of the
   // re-split (interior cells, this rank; reduced when written to the rlog)
   Real resplit_de = 0.0;
@@ -197,6 +209,7 @@ class ResistiveDynGR {
   TaskStatus SyncRecv(int r);
   void RestrictE();
   void ProlongE();
+  void DoffBCs(const DvceArray5D<Real> &a, bool coarse);
 };
 
 }  // namespace resistive

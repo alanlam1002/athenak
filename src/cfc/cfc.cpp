@@ -570,6 +570,17 @@ CFC::CFC(MeshBlockPack *pmbp, ParameterInput *pin) :
   // accrete_to_puncture = true (e.g. the GetOrAdd default in a restart's parameter copy).
   freeze_puncture_mass_ = pin->GetOrAddBoolean("cfc", "freeze_puncture_mass", false);
   accrete_to_puncture_ = pin->GetOrAddBoolean("cfc", "accrete_to_puncture", true);
+  {  // c336 R50 tally guard (default off: unchanged)
+    const std::string g = pin->GetOrAddString("cfc", "accretion_guard", "none");
+    if (g == "nonneg") {
+      accretion_nonneg_ = true;
+    } else if (g != "none") {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "<cfc> accretion_guard = " << g << " (none | nonneg)" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    accretion_dmbh_max_ = pin->GetOrAddReal("cfc", "accretion_dmbh_max", 0.0);
+  }
   if (freeze_puncture_mass_) {
     accrete_to_puncture_ = false;
     pin->SetBoolean("cfc", "accrete_to_puncture", false);
@@ -2684,8 +2695,22 @@ void CFC::AccreteExcisedMass(Driver *pdriver, int stage) {
   // Hand the swallowed energy to the puncture.  Gated on puncture_enabled_ (there is
   // no hole to grow otherwise) and on accrete_to_puncture_, so the tally can be run as
   // a pure diagnostic for comparison.
-  if (puncture_enabled_ && accrete_to_puncture_ && tot[0] != 0.0) {
-    puncture_mass_ += tot[0];
+  // c336 R50 tally guard: with accretion_guard = nonneg a negative cycle tally is rejected (booked,
+  // logged), never taken out of the puncture; the momentum tallies are diagnostics only and unchanged.
+  Real dm_bh = tot[0];
+  if (accretion_nonneg_ && dm_bh < 0.0) {
+    accretion_rejected_ += dm_bh;
+    if (global_variable::my_rank == 0) {
+      std::streamsize p0 = std::cout.precision();
+      std::cout << std::scientific << std::setprecision(10) << "### CFC accretion_guard: rejected dM_adm="
+                << dm_bh << " (cycle " << pmy_pack->pmesh->ncycle << ", segment total "
+                << accretion_rejected_ << ")" << std::endl;
+      std::cout.unsetf(std::ios_base::floatfield); std::cout.precision(p0);
+    }
+    dm_bh = 0.0;
+  }
+  if (puncture_enabled_ && accrete_to_puncture_ && dm_bh != 0.0) {
+    puncture_mass_ += dm_bh;
 
     // All three copies of M_BH must move together.  The two multigrid drivers read
     // their own copies from <cfc> at construction and feed them to
@@ -2721,6 +2746,15 @@ void CFC::AccreteExcisedMass(Driver *pdriver, int stage) {
     alpha_psi_seeded_ = false;
   }
 
+  if (accretion_dmbh_max_ > 0.0 &&
+      !(std::abs(puncture_mass_ - puncture_mass_init_) <= accretion_dmbh_max_)) {
+    std::cout << std::scientific << std::setprecision(10)
+              << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "<cfc> accretion_dmbh_max exceeded: M_BH - M0 = " << (puncture_mass_ - puncture_mass_init_)
+              << " (limit " << accretion_dmbh_max_ << ", cycle " << pmy_pack->pmesh->ncycle
+              << ", this cycle's tally " << tot[0] << ")" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   if (cfc_init_verbose_ && global_variable::my_rank == 0 && tot[0] != 0.0) {
     // NB high precision: M_BH changes are many orders below its O(1) value, so at
     // default stream precision the growth is invisible.

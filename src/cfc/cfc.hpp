@@ -189,6 +189,15 @@ class CFC {
   // M_BH by the swallowed energy.  Set false to keep the tally as a pure diagnostic,
   // which is how the psi^5-vs-psi^6 weighting A/B is run.
   bool accrete_to_puncture_;
+  // <cfc> accretion_guard (c336 R50, user 2026-12-05; default none = unchanged): nonneg = a cycle's
+  // combined excision tally reaches the puncture only when positive (a negative tally -- excised cells
+  // whose reset ADDS energy, i.e. cells holding tau < 0 -- is booked in accretion_rejected_ and not
+  // taken out of M_BH: in c336 R50 such a tally fed a runaway, M_BH - M0 -> -7e102 at t_p + 9.9).
+  // <cfc> accretion_dmbh_max (default 0 = off): stop cleanly (FATAL with the state) if |M_BH - M0|
+  // exceeds it, instead of letting the run blow up.
+  bool accretion_nonneg_ = false;
+  Real accretion_dmbh_max_ = 0.0;
+  Real accretion_rejected_ = 0.0;   // this segment's rejected (negative) tally, diagnostic
   bool freeze_puncture_mass_ = false;   // <cfc> freeze_puncture_mass (R-155 item 2)
   Real puncture_mass_init_ = 0.0;  // for reporting M_BH growth
 

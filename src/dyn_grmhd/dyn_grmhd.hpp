@@ -163,8 +163,15 @@ class DynGRMHDPS : public DynGRMHD {
   TaskStatus ResistivePre2(Driver *d, int stage);
   TaskStatus ResistiveC2PPre(Driver *d, int stage);
   TaskStatus ResistiveImplicit(Driver *d, int stage);
+  TaskStatus ResistivePre1F(Driver *d, int stage);
+  TaskStatus ResistivePre2F(Driver *d, int stage);
+  TaskStatus ResistiveD4Pre(Driver *d, int stage);
+  TaskStatus ResistiveImplicitF(Driver *d, int stage);
+  TaskStatus ResistiveD4(Driver *d, int stage);
   TaskStatus ResistiveConToPrim(Driver *d, int stage);
-  void ResistiveImplicitSolve(Driver *d, int estage);
+  void ResistiveImplicitCell(Driver *d, int estage);
+  void ResistiveImplicitFace(Driver *d, int estage);
+  void ResistiveD4Split();
   void ResistiveC2P(bool record = false, int pstage = -1);
   void ResistivePrimToCon(int is, int ie, int js, int je, int ks, int ke);
 };

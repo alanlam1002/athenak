@@ -86,18 +86,30 @@ class ResistiveDynGR {
   // dE_c = E_solve - FaceAvg(E~)/sqrt(gamma) (undensitised), set at the c2p after each
   // cell solve, restarted; (nmb, 3, n3, n2, n1)
   DvceArray5D<Real> doff;
-  // 07 v2.14 §4.1 item F, F-A: dE_c is set on active cells only and the ghosts are
-  // filled by a blocking same-level/SMR exchange (+ physical BCs) before each c2p
-  MeshBoundaryValuesCC *pbval_doff = nullptr;
+  // 07 v2.15 §3.2.5(d') F-A: dE_c is set on active cells only and the ghosts are filled
+  // by a same-level/SMR exchange (+ physical BCs) before each c2p. One boundary object
+  // per round: the stage-1 pre-implicit c2p and the per-stage c2p (also used blocking at
+  // the stage-0 initialisation, outside the task list).
+  enum DoffRound {kDoffPre = 0, kDoffStage = 1, kNDoff = 2};
+  MeshBoundaryValuesCC *pbval_doff[kNDoff] = {nullptr, nullptr};
   DvceArray5D<Real> coarse_doff = DvceArray5D<Real>("resist_cdoff", 1, 1, 1, 1, 1);
+  bool DoffActive(int r, int stage) const;
+  TaskStatus SendDoff(int r);  // (SMR restrict) + pack and send
+  TaskStatus RecvDoff(int r);  // unpack, SMR prolongation, physical BCs
   void ExchangeDoffBlocking();
-  // TEMPORARY test-only F-B prototype (resistive_fb_test, proposal
-  // 2026-12-02-code-fb-cwork-exchange): blocking same-level exchange between the cell
-  // and the face solves of cwork kWU..kWS (cwork) or cwork + w0 + temperature (full)
-  MeshBoundaryValuesCC *pbval_fb = nullptr;
+  // 07 v2.15 §3.2.5(d') F-B: after each cell solve, every ghost cell with a same-level
+  // neighbour receives the neighbour's complete post-solve tuple (cwork, w0 incl.
+  // scalars, temperature) before the face solve. Coarse/fine and physical-boundary
+  // ghosts keep their own solve tuple (nothing is restricted or prolongated into them;
+  // kWF holds bit flags). One boundary object per solve round: the two stage-1
+  // pre-implicit solves and the per-stage solve.
+  enum FBRound {kFBPre1 = 0, kFBPre2 = 1, kFBStage = 2, kNFB = 3};
+  MeshBoundaryValuesCC *pbval_fb[kNFB] = {nullptr, nullptr, nullptr};
   DvceArray5D<Real> fbbuf = DvceArray5D<Real>("resist_fbbuf", 1, 1, 1, 1, 1);
   DvceArray5D<Real> coarse_fbbuf = DvceArray5D<Real>("resist_cfbbuf", 1, 1, 1, 1, 1);
-  void ExchangeFBBlocking(const DvceArray5D<Real> &w0, const DvceArray5D<Real> &temp);
+  static bool FBActive(int r, int stage, int nexp_stages);
+  TaskStatus SendFB(int r);  // pack the tuple and send
+  TaskStatus RecvFB(int r);  // receive; unpack into same-level ghost cells only
   // resistive_d4 = resplit only: cumulative volume-integrated EM energy change of the
   // re-split (interior cells, this rank; reduced when written to the rlog)
   Real resplit_de = 0.0;
@@ -148,6 +160,16 @@ class ResistiveDynGR {
   TaskStatus SyncRecvEI(Driver *d, int stage);
   TaskStatus ApplyBCsE(Driver *d, int stage);
   TaskStatus ApplyBCsEP(Driver *d, int stage);
+  // F-B rounds (item F; no-ops where the round has no cell solve)
+  TaskStatus SendFB1(Driver *d, int stage);
+  TaskStatus RecvFB1(Driver *d, int stage);
+  TaskStatus SendFB2(Driver *d, int stage);
+  TaskStatus RecvFB2(Driver *d, int stage);
+  TaskStatus SendFBS(Driver *d, int stage);
+  TaskStatus RecvFBS(Driver *d, int stage);
+  // F-A receive rounds (the sends follow the dE_c split in the c2p tasks)
+  TaskStatus RecvDoffPre(Driver *d, int stage);
+  TaskStatus RecvDoffStage(Driver *d, int stage);
   TaskStatus ClearSend(Driver *d, int stage);
   TaskStatus ClearRecv(Driver *d, int stage);
 
@@ -210,6 +232,11 @@ class ResistiveDynGR {
   void RestrictE();
   void ProlongE();
   void DoffBCs(const DvceArray5D<Real> &a, bool coarse);
+  // F-B: 1 on ghost cells covered by a same-level neighbour's buffer (built once; the
+  // mesh is static)
+  DvceArray4D<int> fbmask;
+  bool fbmask_set = false;
+  void BuildFBMask();
 };
 
 }  // namespace resistive

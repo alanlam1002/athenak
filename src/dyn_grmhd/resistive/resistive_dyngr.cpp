@@ -27,6 +27,7 @@
 #include "coordinates/adm.hpp"
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
+#include "dyn_grmhd/dyn_grmhd.hpp"
 #include "dyn_grmhd/resistive/resistive_dyngr.hpp"
 #include "dyn_grmhd/resistive/resistive_mesh_util.hpp"
 #include "dyn_grmhd/resistive/resistive_em.hpp"
@@ -159,20 +160,18 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
   pbval_ep2 = new MeshBoundaryValuesFC(pp, pin);
   pbval_ep2->InitializeBuffers(3);
   if (params.Offset()) {
-    pbval_doff = new MeshBoundaryValuesCC(pp, pin, false);
-    pbval_doff->InitializeBuffers(3);
-  }
-  if (params.fb != FBMode::none) {
-    // TEMPORARY F-B prototype: same-level exchange only (DG-1 meshes are uniform)
-    if (multilevel) {
-      Fatal(__LINE__, "<mhd> resistive_fb_test (test-only F-B prototype) supports a "
-            "uniform mesh only");
+    for (int r = 0; r < kNDoff; ++r) {
+      pbval_doff[r] = new MeshBoundaryValuesCC(pp, pin, false);
+      pbval_doff[r]->InitializeBuffers(3);
     }
-    const int nfb = (params.fb == FBMode::full)
-                    ? kNWORK + pp->pmhd->nmhd + pp->pmhd->nscalars + 1 : kWS + 1;
-    Kokkos::realloc(fbbuf, nmb, nfb, n3, n2, n1);
-    pbval_fb = new MeshBoundaryValuesCC(pp, pin, false);
-    pbval_fb->InitializeBuffers(nfb);
+  }
+  // F-B tuple: cwork, w0 (incl. scalars), temperature
+  const int nfb = kNWORK + pp->pmhd->nmhd + pp->pmhd->nscalars + 1;
+  Kokkos::realloc(fbbuf, nmb, nfb, n3, n2, n1);
+  Kokkos::realloc(fbmask, nmb, n3, n2, n1);
+  for (int r = 0; r < kNFB; ++r) {
+    pbval_fb[r] = new MeshBoundaryValuesCC(pp, pin, false);
+    pbval_fb[r]->InitializeBuffers(nfb);
   }
 
   if (multilevel) {
@@ -183,6 +182,9 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     Kokkos::realloc(coarse_e0.x2f, nmb, nc3, nc2+1, nc1);
     Kokkos::realloc(coarse_e0.x3f, nmb, nc3+1, nc2, nc1);
     if (params.Offset()) Kokkos::realloc(coarse_doff, nmb, 3, nc3, nc2, nc1);
+    // sent to coarser neighbours by PackAndSendCC and received from them; never read
+    // (the F-B unpack skips coarse/fine ghosts)
+    Kokkos::realloc(coarse_fbbuf, nmb, nfb, nc3, nc2, nc1);
     // e0 is LayoutRight (nmb,n3,n2,n1[+1]): the same memory read as (nmb,1,n3,n2,n1[+1])
     e0_alias.x1f = DvceArray5D<Real>(e0.x1f.data(), nmb, 1, n3, n2, n1+1);
     e0_alias.x2f = DvceArray5D<Real>(e0.x2f.data(), nmb, 1, n3, n2+1, n1);
@@ -199,8 +201,8 @@ ResistiveDynGR::~ResistiveDynGR() {
   delete pbval_ei;
   delete pbval_ep;
   delete pbval_ep2;
-  delete pbval_doff;
-  delete pbval_fb;
+  for (int r = 0; r < kNDoff; ++r) delete pbval_doff[r];
+  for (int r = 0; r < kNFB; ++r) delete pbval_fb[r];
   for (int r = 0; r < kNSync; ++r) delete psync[r];
 }
 
@@ -255,6 +257,7 @@ void ResistiveDynGR::CheckConstantMetric() const {
 // pre-implicit solves.
 
 TaskStatus ResistiveDynGR::InitRecv(Driver *d, int stage) {
+  const int nfb = fbbuf.extent_int(1);
   TaskStatus ts = pbval_e->InitRecv(3);
   if (ts != TaskStatus::complete) return ts;
   ts = pbval_e->InitFluxRecv(3);
@@ -265,6 +268,16 @@ TaskStatus ResistiveDynGR::InitRecv(Driver *d, int stage) {
     ts = pbval_ep->InitRecv(3);
     if (ts != TaskStatus::complete) return ts;
     ts = pbval_ep2->InitRecv(3);
+    if (ts != TaskStatus::complete) return ts;
+  }
+  for (int r = 0; r < kNFB; ++r) {
+    if (!FBActive(r, stage, d->nexp_stages)) continue;
+    ts = pbval_fb[r]->InitRecv(nfb);
+    if (ts != TaskStatus::complete) return ts;
+  }
+  for (int r = 0; r < kNDoff; ++r) {
+    if (!DoffActive(r, stage)) continue;
+    ts = pbval_doff[r]->InitRecv(3);
     if (ts != TaskStatus::complete) return ts;
   }
   if (multilevel) {
@@ -289,6 +302,16 @@ TaskStatus ResistiveDynGR::ClearSend(Driver *d, int stage) {
     ts = pbval_ep2->ClearSend();
     if (ts != TaskStatus::complete) return ts;
   }
+  for (int r = 0; r < kNFB; ++r) {
+    if (!FBActive(r, stage, d->nexp_stages)) continue;
+    ts = pbval_fb[r]->ClearSend();
+    if (ts != TaskStatus::complete) return ts;
+  }
+  for (int r = 0; r < kNDoff; ++r) {
+    if (!DoffActive(r, stage)) continue;
+    ts = pbval_doff[r]->ClearSend();
+    if (ts != TaskStatus::complete) return ts;
+  }
   if (multilevel) {
     for (int r = (stage == 1)? 0 : kSyncE; r < kNSync; ++r) {
       ts = psync[r]->ClearFluxSend();
@@ -309,6 +332,16 @@ TaskStatus ResistiveDynGR::ClearRecv(Driver *d, int stage) {
     ts = pbval_ep->ClearRecv();
     if (ts != TaskStatus::complete) return ts;
     ts = pbval_ep2->ClearRecv();
+    if (ts != TaskStatus::complete) return ts;
+  }
+  for (int r = 0; r < kNFB; ++r) {
+    if (!FBActive(r, stage, d->nexp_stages)) continue;
+    ts = pbval_fb[r]->ClearRecv();
+    if (ts != TaskStatus::complete) return ts;
+  }
+  for (int r = 0; r < kNDoff; ++r) {
+    if (!DoffActive(r, stage)) continue;
+    ts = pbval_doff[r]->ClearRecv();
     if (ts != TaskStatus::complete) return ts;
   }
   if (multilevel) {
@@ -449,27 +482,53 @@ void ResistiveDynGR::ExchangeEBlocking() {
 }
 
 //----------------------------------------------------------------------------------------
-//! F-A (07 v2.14 §4.1 item F): ghost dE_c from the neighbours' active cells, so every
-//! copy of a cell carries the same offset (blocking; called inside ResistiveC2P on all
-//! ranks at the same points). SMR: restrict, exchange, prolongate as for U.
+//! F-A (07 v2.15 §3.2.5(d')): ghost dE_c from the neighbours' active cells, so every
+//! copy of a cell carries the same offset. SMR: restrict, exchange, prolongate as for U.
+//! Rounds: kDoffPre (stage-1 pre-implicit c2p), kDoffStage (per-stage c2p).
 
-void ResistiveDynGR::ExchangeDoffBlocking() {
+bool ResistiveDynGR::DoffActive(int r, int stage) const {
+  if (!params.Offset()) return false;
+  return (r == kDoffStage) || (stage == 1);
+}
+
+TaskStatus ResistiveDynGR::SendDoff(int r) {
   if (multilevel) pmy_pack->pmesh->pmr->RestrictCC(doff, coarse_doff);
-  pbval_doff->InitRecv(3);
-  pbval_doff->PackAndSendCC(doff, coarse_doff);
-  pbval_doff->ClearSend();
-  pbval_doff->ClearRecv();
-  TaskStatus ts = pbval_doff->RecvAndUnpackCC(doff, coarse_doff);
-  if (ts != TaskStatus::complete) {
-    Fatal(__LINE__, "resistive: blocking dE_c exchange did not complete");
-  }
+  return pbval_doff[r]->PackAndSendCC(doff, coarse_doff);
+}
+
+TaskStatus ResistiveDynGR::RecvDoff(int r) {
+  TaskStatus ts = pbval_doff[r]->RecvAndUnpackCC(doff, coarse_doff);
+  if (ts != TaskStatus::complete) return ts;
   const bool periodic = pmy_pack->pmesh->strictly_periodic;
   if (multilevel) {
-    pbval_doff->FillCoarseInBndryCC(doff, coarse_doff);
+    pbval_doff[r]->FillCoarseInBndryCC(doff, coarse_doff);
     if (!periodic) DoffBCs(coarse_doff, true);
-    pbval_doff->ProlongateCC(doff, coarse_doff);
+    pbval_doff[r]->ProlongateCC(doff, coarse_doff);
   }
   if (!periodic) DoffBCs(doff, false);
+  return TaskStatus::complete;
+}
+
+TaskStatus ResistiveDynGR::RecvDoffPre(Driver *d, int stage) {
+  if (!DoffActive(kDoffPre, stage)) return TaskStatus::complete;
+  return RecvDoff(kDoffPre);
+}
+
+TaskStatus ResistiveDynGR::RecvDoffStage(Driver *d, int stage) {
+  if (!DoffActive(kDoffStage, stage)) return TaskStatus::complete;
+  return RecvDoff(kDoffStage);
+}
+
+//! Blocking form for the stage-0 c2p (driver initialisation, outside the task list;
+//! called on all ranks at the same point).
+void ResistiveDynGR::ExchangeDoffBlocking() {
+  pbval_doff[kDoffStage]->InitRecv(3);
+  SendDoff(kDoffStage);
+  pbval_doff[kDoffStage]->ClearSend();
+  pbval_doff[kDoffStage]->ClearRecv();
+  if (RecvDoff(kDoffStage) != TaskStatus::complete) {
+    Fatal(__LINE__, "resistive: blocking dE_c exchange did not complete");
+  }
 }
 
 //----------------------------------------------------------------------------------------
@@ -536,43 +595,129 @@ void ResistiveDynGR::DoffBCs(const DvceArray5D<Real> &a, bool coarse) {
 }
 
 //----------------------------------------------------------------------------------------
-//! TEMPORARY F-B prototype (resistive_fb_test): after the cell solves, overwrite the
-//! ghost copies of the cell-solve outputs with the neighbours' active values (uniform
-//! mesh; physical-boundary ghosts keep their own solve). cwork: kWU, kWR, kWB, kWS;
-//! full: all of cwork, w0 and the temperature.
+//! F-B (07 v2.15 §3.2.5(d')): after each cell solve, the ghost copies of the complete
+//! post-solve tuple (cwork, w0 incl. scalars, temperature) are overwritten with the
+//! same-level neighbours' values. Coarse/fine and physical-boundary ghosts keep their
+//! own solve tuple: data from coarser/finer neighbours land in coarse_fbbuf or in
+//! fbbuf cells outside the mask and are never copied back.
+//! Rounds: kFBPre1, kFBPre2 (stage-1 pre-implicit solves), kFBStage (per-stage solve,
+//! only while stage < nexp_stages).
 
-void ResistiveDynGR::ExchangeFBBlocking(const DvceArray5D<Real> &w0,
-                                        const DvceArray5D<Real> &temp) {
-  const bool full = (params.fb == FBMode::full);
-  const int ncw = full ? static_cast<int>(kNWORK) : static_cast<int>(kWS) + 1;
-  const int nw = full ? w0.extent_int(1) : 0;
+bool ResistiveDynGR::FBActive(int r, int stage, int nexp_stages) {
+  return (r == kFBStage) ? (stage < nexp_stages) : (stage == 1);
+}
+
+void ResistiveDynGR::BuildFBMask() {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int nnghbr = pmy_pack->pmb->nnghbr;
+  const int n3 = fbmask.extent_int(1), n2 = fbmask.extent_int(2);
+  const int n1 = fbmask.extent_int(3);
+  // receive ranges of same-level neighbours, (bis, bie, bjs, bje, bks, bke) per buffer
+  Kokkos::View<int**, DevMemSpace> rng("resist_fbrng", nnghbr, 6);
+  auto hrng = Kokkos::create_mirror_view(rng);
+  for (int n = 0; n < nnghbr; ++n) {
+    const auto &ib = pbval_fb[0]->recvbuf[n].isame[0];
+    hrng(n, 0) = ib.bis;
+    hrng(n, 1) = ib.bie;
+    hrng(n, 2) = ib.bjs;
+    hrng(n, 3) = ib.bje;
+    hrng(n, 4) = ib.bks;
+    hrng(n, 5) = ib.bke;
+  }
+  Kokkos::deep_copy(rng, hrng);
+  auto &nghbr = pmy_pack->pmb->nghbr;
+  auto &mblev = pmy_pack->pmb->mb_lev;
+  auto msk = fbmask;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, ks = indcs.ks;
+  const int je = (indcs.nx2 > 1) ? indcs.je : js;
+  const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
+  par_for("resist_fbmask", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    int f = 0;
+    const bool active = (i >= is && i <= ie && j >= js && j <= je && k >= ks && k <= ke);
+    for (int n = 0; n < nnghbr && !active; ++n) {
+      if (nghbr.d_view(m, n).gid < 0 || nghbr.d_view(m, n).lev != mblev.d_view(m)) {
+        continue;
+      }
+      if (i >= rng(n, 0) && i <= rng(n, 1) && j >= rng(n, 2) && j <= rng(n, 3) &&
+          k >= rng(n, 4) && k <= rng(n, 5)) {
+        f = 1;
+      }
+    }
+    msk(m, k, j, i) = f;
+  });
+  fbmask_set = true;
+}
+
+TaskStatus ResistiveDynGR::SendFB(int r) {
+  auto *pdg = pmy_pack->pdyngr;
+  const int ncw = static_cast<int>(kNWORK);
+  const int nw = pmy_pack->pmhd->w0.extent_int(1);
   const int nfb = fbbuf.extent_int(1);
   const int nmb1 = pmy_pack->nmb_thispack - 1;
   const int n3 = cwork.extent_int(2), n2 = cwork.extent_int(3), n1 = cwork.extent_int(4);
   auto buf = fbbuf;
   auto cw = cwork;
-  auto w0_ = w0;
-  auto t_ = temp;
+  auto w0_ = pmy_pack->pmhd->w0;
+  auto t_ = pdg->temperature;
   par_for("resist_fb_pack", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
     for (int n = 0; n < ncw; ++n) buf(m, n, k, j, i) = cw(m, n, k, j, i);
     for (int n = 0; n < nw; ++n) buf(m, ncw + n, k, j, i) = w0_(m, n, k, j, i);
-    if (full) buf(m, nfb - 1, k, j, i) = t_(m, 0, k, j, i);
+    buf(m, nfb - 1, k, j, i) = t_(m, 0, k, j, i);
   });
-  pbval_fb->InitRecv(nfb);
-  pbval_fb->PackAndSendCC(fbbuf, coarse_fbbuf);
-  pbval_fb->ClearSend();
-  pbval_fb->ClearRecv();
-  TaskStatus ts = pbval_fb->RecvAndUnpackCC(fbbuf, coarse_fbbuf);
-  if (ts != TaskStatus::complete) {
-    Fatal(__LINE__, "resistive: blocking F-B exchange did not complete");
-  }
+  return pbval_fb[r]->PackAndSendCC(fbbuf, coarse_fbbuf);
+}
+
+TaskStatus ResistiveDynGR::RecvFB(int r) {
+  TaskStatus ts = pbval_fb[r]->RecvAndUnpackCC(fbbuf, coarse_fbbuf);
+  if (ts != TaskStatus::complete) return ts;
+  if (!fbmask_set) BuildFBMask();
+  auto *pdg = pmy_pack->pdyngr;
+  const int ncw = static_cast<int>(kNWORK);
+  const int nw = pmy_pack->pmhd->w0.extent_int(1);
+  const int nfb = fbbuf.extent_int(1);
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int n3 = cwork.extent_int(2), n2 = cwork.extent_int(3), n1 = cwork.extent_int(4);
+  auto buf = fbbuf;
+  auto cw = cwork;
+  auto w0_ = pmy_pack->pmhd->w0;
+  auto t_ = pdg->temperature;
+  auto msk = fbmask;
   par_for("resist_fb_unpack", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    if (msk(m, k, j, i) == 0) return;
     for (int n = 0; n < ncw; ++n) cw(m, n, k, j, i) = buf(m, n, k, j, i);
     for (int n = 0; n < nw; ++n) w0_(m, n, k, j, i) = buf(m, ncw + n, k, j, i);
-    if (full) t_(m, 0, k, j, i) = buf(m, nfb - 1, k, j, i);
+    t_(m, 0, k, j, i) = buf(m, nfb - 1, k, j, i);
   });
+  return TaskStatus::complete;
+}
+
+TaskStatus ResistiveDynGR::SendFB1(Driver *d, int stage) {
+  if (!FBActive(kFBPre1, stage, d->nexp_stages)) return TaskStatus::complete;
+  return SendFB(kFBPre1);
+}
+TaskStatus ResistiveDynGR::RecvFB1(Driver *d, int stage) {
+  if (!FBActive(kFBPre1, stage, d->nexp_stages)) return TaskStatus::complete;
+  return RecvFB(kFBPre1);
+}
+TaskStatus ResistiveDynGR::SendFB2(Driver *d, int stage) {
+  if (!FBActive(kFBPre2, stage, d->nexp_stages)) return TaskStatus::complete;
+  return SendFB(kFBPre2);
+}
+TaskStatus ResistiveDynGR::RecvFB2(Driver *d, int stage) {
+  if (!FBActive(kFBPre2, stage, d->nexp_stages)) return TaskStatus::complete;
+  return RecvFB(kFBPre2);
+}
+TaskStatus ResistiveDynGR::SendFBS(Driver *d, int stage) {
+  if (!FBActive(kFBStage, stage, d->nexp_stages)) return TaskStatus::complete;
+  return SendFB(kFBStage);
+}
+TaskStatus ResistiveDynGR::RecvFBS(Driver *d, int stage) {
+  if (!FBActive(kFBStage, stage, d->nexp_stages)) return TaskStatus::complete;
+  return RecvFB(kFBStage);
 }
 
 //----------------------------------------------------------------------------------------

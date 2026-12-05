@@ -24,11 +24,6 @@
 //!                            cell, §3.2.3(d))
 //!   resistive_fail_reason_cycles = 0    (test-only; log failure reasons for
 //!                            cycles < N to <base>.rfail.txt)
-//!   resistive_fb_test      = none|cwork|full (TEMPORARY test-only switch while proposal
-//!                            2026-12-02-code-fb-cwork-exchange is open, 07 v2.14 item F
-//!                            F-B: same-level ghost exchange after each cell solve of
-//!                            cwork kWU/kWR/kWB/kWS (cwork), or of all of cwork, w0 and
-//!                            the temperature (full); none = no exchange)
 //!   resistive_newton_tol   = 1e-11
 //!   resistive_newton_maxit = 30
 //!   resistive_allow_incomplete = false  (developer switch while steps are unfinished)
@@ -54,8 +49,6 @@ enum class NewtonFallback {lagged_v, fail, blend};
 // 07 v2.10 §3.2.5(g): offset (a'), offset_emc (a''), resplit (b, comparison only)
 enum class D4Mode {average, keep, offset, offset_emc, resplit};
 enum class ImplicitResidual {c2p, momentum};
-// TEMPORARY (proposal 2026-12-02-code-fb-cwork-exchange): F-B prototype variants
-enum class FBMode {none, cwork, full};
 
 struct ResistiveParams {
   bool enabled = false;
@@ -77,7 +70,6 @@ struct ResistiveParams {
   Real floor_accept_tol = 1.0e-3;
   D4Mode d4 = D4Mode::average;
   int fail_reason_cycles = 0;
-  FBMode fb = FBMode::none;  // TEMPORARY test-only switch (F-B prototype)
   // FA/blend or d4 keep on: ResistiveC2P consumes the per-cell flags (D4 keep/eps_D4)
   bool Prototype() const {
     return newton_fallback == NewtonFallback::blend || floor_accept ||

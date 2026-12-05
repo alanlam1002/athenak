@@ -161,8 +161,14 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
   pnr->QueueTask(&ResistiveDynGR::CopyE, pr, MHD_RCopyE, "MHD_RCopyE", Task_Run);
   pnr->QueueTask(&Self::ResistivePre1, this, MHD_RPre1, "MHD_RPre1", Task_Run,
                  {MHD_CopyU, MHD_RCopyE});
+  pnr->QueueTask(&ResistiveDynGR::SendFB1, pr, MHD_RSendFB1, "MHD_RSendFB1", Task_Run,
+                 {MHD_RPre1});
+  pnr->QueueTask(&ResistiveDynGR::RecvFB1, pr, MHD_RRecvFB1, "MHD_RRecvFB1", Task_Run,
+                 {MHD_RSendFB1});
+  pnr->QueueTask(&Self::ResistivePre1F, this, MHD_RPre1F, "MHD_RPre1F", Task_Run,
+                 {MHD_RRecvFB1});
   pnr->QueueTask(&ResistiveDynGR::SyncSendEP, pr, MHD_RSyncSEP, "MHD_RSyncSEP",
-                 Task_Run, {MHD_RPre1});
+                 Task_Run, {MHD_RPre1F});
   pnr->QueueTask(&ResistiveDynGR::SyncRecvEP, pr, MHD_RSyncREP, "MHD_RSyncREP",
                  Task_Run, {MHD_RSyncSEP});
   pnr->QueueTask(&ResistiveDynGR::SendEP, pr, MHD_RSendEP, "MHD_RSendEP", Task_Run,
@@ -173,8 +179,14 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
                  {MHD_RRecvEP});
   pnr->QueueTask(&Self::ResistivePre2, this, MHD_RPre2, "MHD_RPre2", Task_Run,
                  {MHD_RBCsEP});
+  pnr->QueueTask(&ResistiveDynGR::SendFB2, pr, MHD_RSendFB2, "MHD_RSendFB2", Task_Run,
+                 {MHD_RPre2});
+  pnr->QueueTask(&ResistiveDynGR::RecvFB2, pr, MHD_RRecvFB2, "MHD_RRecvFB2", Task_Run,
+                 {MHD_RSendFB2});
+  pnr->QueueTask(&Self::ResistivePre2F, this, MHD_RPre2F, "MHD_RPre2F", Task_Run,
+                 {MHD_RRecvFB2});
   pnr->QueueTask(&ResistiveDynGR::SyncSendEP2, pr, MHD_RSyncSEP2, "MHD_RSyncSEP2",
-                 Task_Run, {MHD_RPre2});
+                 Task_Run, {MHD_RPre2F});
   pnr->QueueTask(&ResistiveDynGR::SyncRecvEP2, pr, MHD_RSyncREP2, "MHD_RSyncREP2",
                  Task_Run, {MHD_RSyncSEP2});
   pnr->QueueTask(&ResistiveDynGR::SendEP2, pr, MHD_RSendEP2, "MHD_RSendEP2", Task_Run,
@@ -183,8 +195,12 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
                  {MHD_RSendEP2});
   pnr->QueueTask(&ResistiveDynGR::ApplyBCsEP, pr, MHD_RBCsEP2, "MHD_RBCsEP2", Task_Run,
                  {MHD_RRecvEP2});
-  pnr->QueueTask(&Self::ResistiveC2PPre, this, MHD_RC2PPre, "MHD_RC2PPre", Task_Run,
+  pnr->QueueTask(&Self::ResistiveD4Pre, this, MHD_RD4Pre, "MHD_RD4Pre", Task_Run,
                  {MHD_RBCsEP2});
+  pnr->QueueTask(&ResistiveDynGR::RecvDoffPre, pr, MHD_RRecvDoffPre, "MHD_RRecvDoffPre",
+                 Task_Run, {MHD_RD4Pre});
+  pnr->QueueTask(&Self::ResistiveC2PPre, this, MHD_RC2PPre, "MHD_RC2PPre", Task_Run,
+                 {MHD_RRecvDoffPre});
 
   // explicit stage
   pnr->QueueTask(&Self::ResistiveFluxes, this, MHD_Flux, "MHD_Flux", Task_Run,
@@ -232,8 +248,14 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
   // implicit Ohmic step, E~ exchange, final c2p
   pnr->QueueTask(&Self::ResistiveImplicit, this, MHD_RImpl, "MHD_RImpl", Task_Run,
                  {MHD_BCS, MHD_RBCsE});
+  pnr->QueueTask(&ResistiveDynGR::SendFBS, pr, MHD_RSendFB, "MHD_RSendFB", Task_Run,
+                 {MHD_RImpl});
+  pnr->QueueTask(&ResistiveDynGR::RecvFBS, pr, MHD_RRecvFB, "MHD_RRecvFB", Task_Run,
+                 {MHD_RSendFB});
+  pnr->QueueTask(&Self::ResistiveImplicitF, this, MHD_RImplF, "MHD_RImplF", Task_Run,
+                 {MHD_RRecvFB});
   pnr->QueueTask(&ResistiveDynGR::SyncSendEI, pr, MHD_RSyncSEI, "MHD_RSyncSEI",
-                 Task_Run, {MHD_RImpl});
+                 Task_Run, {MHD_RImplF});
   pnr->QueueTask(&ResistiveDynGR::SyncRecvEI, pr, MHD_RSyncREI, "MHD_RSyncREI",
                  Task_Run, {MHD_RSyncSEI});
   pnr->QueueTask(&ResistiveDynGR::SendEI, pr, MHD_RSendEI, "MHD_RSendEI", Task_Run,
@@ -242,7 +264,10 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
                  {MHD_RSendEI});
   pnr->QueueTask(&ResistiveDynGR::ApplyBCsE, pr, MHD_RBCsEI, "MHD_RBCsEI", Task_Run,
                  {MHD_RRecvEI});
-  pnr->QueueTask(&Self::ConToPrim, this, MHD_C2P, "MHD_C2P", Task_Run, {MHD_RBCsEI});
+  pnr->QueueTask(&Self::ResistiveD4, this, MHD_RD4, "MHD_RD4", Task_Run, {MHD_RBCsEI});
+  pnr->QueueTask(&ResistiveDynGR::RecvDoffStage, pr, MHD_RRecvDoff, "MHD_RRecvDoff",
+                 Task_Run, {MHD_RD4});
+  pnr->QueueTask(&Self::ConToPrim, this, MHD_C2P, "MHD_C2P", Task_Run, {MHD_RRecvDoff});
   pnr->QueueTask(&MHD::NewTimeStep, pmhd, MHD_Newdt, "MHD_Newdt", Task_Run, {MHD_C2P});
 
   pnr->QueueTask(&MHD::ClearSend, pmhd, MHD_ClearS, "MHD_ClearS", Task_End);
@@ -254,13 +279,35 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
 //----------------------------------------------------------------------------------------
 template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre1(Driver *d, int stage) {
-  if (stage == 1) ResistiveImplicitSolve(d, -1);
+  if (stage == 1) ResistiveImplicitCell(d, -1);
+  return TaskStatus::complete;
+}
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre1F(Driver *d, int stage) {
+  if (stage == 1) ResistiveImplicitFace(d, -1);
   return TaskStatus::complete;
 }
 
 template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre2(Driver *d, int stage) {
-  if (stage == 1) ResistiveImplicitSolve(d, 0);
+  if (stage == 1) ResistiveImplicitCell(d, 0);
+  return TaskStatus::complete;
+}
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre2F(Driver *d, int stage) {
+  if (stage == 1) ResistiveImplicitFace(d, 0);
+  return TaskStatus::complete;
+}
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Pre(Driver *d, int stage) {
+  if (stage != 1) return TaskStatus::complete;
+  ResistiveD4Split();
+  if (presist->DoffActive(resistive::ResistiveDynGR::kDoffPre, stage)) {
+    return presist->SendDoff(resistive::ResistiveDynGR::kDoffPre);
+  }
   return TaskStatus::complete;
 }
 
@@ -272,7 +319,22 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2PPre(Driver *d, int st
 
 template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicit(Driver *d, int stage) {
-  ResistiveImplicitSolve(d, stage);
+  ResistiveImplicitCell(d, stage);
+  return TaskStatus::complete;
+}
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitF(Driver *d, int stage) {
+  ResistiveImplicitFace(d, stage);
+  return TaskStatus::complete;
+}
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4(Driver *d, int stage) {
+  ResistiveD4Split();
+  if (presist->DoffActive(resistive::ResistiveDynGR::kDoffStage, stage)) {
+    return presist->SendDoff(resistive::ResistiveDynGR::kDoffStage);
+  }
   return TaskStatus::complete;
 }
 
@@ -282,6 +344,10 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
     // driver initialisation (after the pgen and the U/B exchange): sync E~ ghosts
     presist->CheckConstantMetric();
     presist->ExchangeEBlocking();
+    // the in-list c2p does the split and the F-A exchange as separate tasks (MHD_RD4,
+    // MHD_RRecvDoff); here they run in place (also syncs the pgen/restart dE_c)
+    ResistiveD4Split();
+    if (presist->params.Offset()) presist->ExchangeDoffBlocking();
   }
   ResistiveC2P(stage > 0, (stage > 0) ? stage : -1);
   if (presist->Probing()) {
@@ -491,8 +557,8 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
 //! u (D2) and store R = (E~new - E~old)/(a_impl dt) in Driver::impl_src_e.
 
 template<class EOSPolicy, class ErrorPolicy>
-void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitSolve(Driver *pdriver,
-                                                                int estage) {
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
+                                                               int estage) {
   const int istage = estage + 2;
   const bool probe = presist->Probing();
   if (probe) {
@@ -703,11 +769,30 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitSolve(Driver *pdriver,
     }
   });
   if (dorfail) presist->WriteRFail(ncyc + 1, istage);
-  // TEMPORARY F-B prototype (resistive_fb_test): ghost cell-solve outputs from the owner
-  if (presist->params.fb != resistive::FBMode::none) {
-    presist->ExchangeFBBlocking(w0_, temp_);
-  }
+}
 
+//----------------------------------------------------------------------------------------
+//! Face solves of an implicit step, after the F-B exchange of the cell-solve tuple
+//! (07 v2.15 §3.2.5(d')): E~ on every face from the two adjacent cells' kWU/kWB/kWR/kWS.
+
+template<class EOSPolicy, class ErrorPolicy>
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver *pdriver,
+                                                               int estage) {
+  if (estage >= pdriver->nexp_stages) return;
+  const int istage = estage + 2;
+  const bool probe = presist->Probing();
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int n1 = indcs.nx1 + 2*indcs.ng;
+  const int n2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*indcs.ng) : 1;
+  const int n3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*indcs.ng) : 1;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  auto adm = pmy_pack->padm->adm;
+  auto w0_ = pmy_pack->pmhd->w0;
+  auto temp_ = temperature;
+  auto cw = presist->cwork;
+  DvceFaceFld4D<Real> bf = pmy_pack->pmhd->b0;
+  DvceFaceFld4D<Real> ef = presist->e0;
+  const Real adt = pdriver->a_impl*(pmy_pack->pmesh->dt);
   auto rs = pdriver->impl_src_e;
   const int s = istage - 1;
   const int nn[3] = {n1, n2, n3};
@@ -760,12 +845,12 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitSolve(Driver *pdriver,
 }
 
 //----------------------------------------------------------------------------------------
-//! Final resistive c2p on all cells (07 D4): E = face average of E~/sqrt(gamma), remove
-//! the EM part from (S_i, tau), hydro c2p with B = 0. Sets w0, temperature, bcc0 and emc.
+//! d4 split after a cell solve (07 v2.10 §3.2.5): sets dE_c on active cells (offset,
+//! offset_emc; the ghosts follow from the F-A exchange) or re-splits u0 (resplit).
+//! No-op for the other resistive_d4 keys.
 
 template<class EOSPolicy, class ErrorPolicy>
-void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
-                                                     const int pstage) {
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Split() {
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   const int n1 = indcs.nx1 + 2*indcs.ng;
   const int n2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*indcs.ng) : 1;
@@ -850,9 +935,60 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
     });
   }
 
-  // F-A: every copy of a cell carries its owner's dE_c (also syncs the pgen/restart
-  // values at the stage-0 call)
-  if (doffon) presist->ExchangeDoffBlocking();
+  if (resplit) {
+    Real h = 0.0;
+    Kokkos::deep_copy(h, rde);
+    presist->resplit_de += h;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! Final resistive c2p on all cells (07 D4): E = face average of E~/sqrt(gamma), remove
+//! the EM part from (S_i, tau), hydro c2p with B = 0. Sets w0, temperature, bcc0 and emc.
+
+template<class EOSPolicy, class ErrorPolicy>
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
+                                                     const int pstage) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int n1 = indcs.nx1 + 2*indcs.ng;
+  const int n2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*indcs.ng) : 1;
+  const int n3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*indcs.ng) : 1;
+  const int nmb = pmy_pack->nmb_thispack;
+  const int nmhd = pmy_pack->pmhd->nmhd;
+  const int nscal = pmy_pack->pmhd->nscalars;
+  auto &ps_ = eos.ps;
+  const Real mb = ps_.GetEOS().GetBaryonMass();
+  auto adm = pmy_pack->padm->adm;
+  auto w0_ = pmy_pack->pmhd->w0;
+  auto u0_ = pmy_pack->pmhd->u0;
+  auto bcc_ = pmy_pack->pmhd->bcc0;
+  auto temp_ = temperature;
+  auto emc_ = presist->emc;
+  DvceFaceFld4D<Real> bf = pmy_pack->pmhd->b0;
+  DvceFaceFld4D<Real> ef = presist->e0;
+  const int nkji = n3*n2*n1, nji = n2*n1;
+  const resistive::SigmaMHist hist = presist->hist;
+  // 07 v2.8 §3.2.3(d) prototype: flagged cells (and every solved cell under
+  // resistive_d4 = keep) keep their implicit-step fluid state; eps_D4 is logged
+  const bool proto = presist->params.Prototype();
+  const bool d4keep = (presist->params.d4 == resistive::D4Mode::keep);
+  // 07 v2.10 §3.2.5: the fluid split uses E_split = FaceAvg(E~)/sqrt(gamma) + dE_c, with
+  // dE_c = E_solve - FaceAvg(E~)/sqrt(gamma) set here after each cell solve (0 where the
+  // solve hard-failed). offset_emc also puts E_split into emc. resplit (comparison arm):
+  // after a solve, u0 += EM(E_face) - EM(E_solve) at fixed fluid.
+  const bool doffon = presist->params.Offset();
+  const bool emcsplit = (presist->params.d4 == resistive::D4Mode::offset_emc);
+  const bool resplit = (presist->params.d4 == resistive::D4Mode::resplit);
+  auto doff_ = presist->doff;
+  auto &mbsize = pmy_pack->pmb->mb_size;
+  const bool multi_d = (indcs.nx2 > 1), three_d = (indcs.nx3 > 1);
+  const resistive::ProtoLog plog = presist->plog;
+  auto cw = presist->cwork;
+  const Real sigmax = presist->params.sigma_max;
+  const bool ceiling = (sigmax < 0.1*std::numeric_limits<float>::max());
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, ks = indcs.ks;
+  const int je = (indcs.nx2 > 1) ? indcs.je : js;
+  const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
 
   if (presist->Probing() && pstage >= 0) {
     // 07 v2.10 §3.2.5: c2p input (totals, solve flags and E, E~, dE_c) to log the
@@ -989,11 +1125,6 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
       for (int n = 0; n < nscal; ++n) u0_(m, nmhd + n, k, j, i) = cons[CYD + n]*sg;
     }
   }, Kokkos::Sum<int>(nerr));
-  if (resplit) {
-    Real h = 0.0;
-    Kokkos::deep_copy(h, rde);
-    presist->resplit_de += h;
-  }
   if (nerr > 0) {
     std::cout << "### WARNING: resistive c2p failed in " << nerr << " cells on rank "
               << global_variable::my_rank << std::endl;
@@ -1071,9 +1202,17 @@ template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre1(Driver*, i
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre2(Driver*, int); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2PPre(Driver*, int); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicit(Driver*, int); \
+template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre1F(Driver*, int); \
+template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre2F(Driver*, int); \
+template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Pre(Driver*, int); \
+template TaskStatus \
+    DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitF(Driver*, int); \
+template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4(Driver*, int); \
 template TaskStatus \
     DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver*, int); \
-template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitSolve(Driver*, int); \
+template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver*, int); \
+template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver*, int); \
+template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Split(); \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(bool, int); \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePrimToCon(int, int, int, int, \
                                                                      int, int);

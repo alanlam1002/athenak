@@ -35,7 +35,7 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_newton_tol", "resistive_newton_maxit", "resistive_allow_incomplete",
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
-    "resistive_fail_reason_cycles", "resistive_fb_test"};
+    "resistive_fail_reason_cycles"};
   return keys;
 }
 
@@ -176,18 +176,6 @@ ResistiveParams ParseResistiveParams(ParameterInput *pin, const std::string &blo
   rp.fail_reason_cycles = pin->GetOrAddInteger(block, "resistive_fail_reason_cycles", 0);
   if (rp.fail_reason_cycles < 0) {
     Fatal(__LINE__, "<" + block + "> resistive_fail_reason_cycles must be >= 0");
-  }
-  // TEMPORARY test-only switch (proposal 2026-12-02-code-fb-cwork-exchange)
-  std::string fbs = pin->GetOrAddString(block, "resistive_fb_test", "none");
-  if (fbs == "none") {
-    rp.fb = FBMode::none;
-  } else if (fbs == "cwork") {
-    rp.fb = FBMode::cwork;
-  } else if (fbs == "full") {
-    rp.fb = FBMode::full;
-  } else {
-    Fatal(__LINE__, "<" + block + "> resistive_fb_test = '" + fbs +
-          "' not recognised; use none|cwork|full");
   }
   return rp;
 }

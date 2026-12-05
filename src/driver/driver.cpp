@@ -34,6 +34,9 @@
 #include <mpi.h>
 #endif
 
+// magweb C-111: con2prim replay count (<time> c2p_replay, default 0 = off; c2p-det gate)
+int cfcopt_c2p_replay = 0;
+
 //----------------------------------------------------------------------------------------
 // constructor, initializes data structures and parameters
 //
@@ -488,6 +491,7 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
     if (wall_time > 0.) {
       elapsed_time = UpdateWallClock();
     }
+    cfcopt_c2p_replay = pin->GetOrAddInteger("time", "c2p_replay", 0);   // c2p-det gate
     while ((pmesh->time < tlim) && (pmesh->ncycle < nlim || nlim < 0) &&
            (elapsed_time < wall_time)) {
       pmesh->ClearMeshUpdated();

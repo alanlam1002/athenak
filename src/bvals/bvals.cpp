@@ -280,6 +280,60 @@ void MeshBoundaryValues::BuildRankPackedVarMetadata(const int nvars) {
     }
   }
 
+  // Debug audit (c346, the regrid hang in this exchange; env ATHENAK_CHECK_RANKPACK=1 report,
+  // =2 report and abort; inactive otherwise): (a) every nghbr's stored rank against the mesh's
+  // owner table rank_eachmb[gid]; (b) the per-peer entry counts -- what each rank will send me
+  // (MPI_Alltoall) against what I will post receives for. A mismatch in (b) is a guaranteed
+  // MPI_Waitall hang below.
+  if (const char *ckenv = std::getenv("ATHENAK_CHECK_RANKPACK")) {
+    const int ckmode = std::atoi(ckenv);
+    if (ckmode > 0) {
+      Mesh *pmc = pmy_pack->pmesh;
+      int nbad_rank = 0;
+      for (int m=0; m<nmb; ++m) {
+        for (int n=0; n<nnghbr; ++n) {
+          const int g = nghbr.h_view(m,n).gid;
+          if (g < 0) continue;
+          const int rstored = nghbr.h_view(m,n).rank;
+          const int rtrue = pmc->rank_eachmb[g];
+          if (rstored != rtrue) {
+            if (nbad_rank < 20) {
+              std::cout << "### RANKPACK rank " << my_rank << " cycle " << pmc->ncycle
+                        << ": nghbr(m=" << m << " gid=" << pmy_pack->gids + m << ", n=" << n
+                        << ") -> gid " << g << " stored rank " << rstored
+                        << " but rank_eachmb " << rtrue << std::endl;
+            }
+            ++nbad_rank;
+          }
+        }
+      }
+      const int nranks = global_variable::nranks;
+      std::vector<int> sendcnt(nranks, 0), recvexp(nranks, 0), got(nranks, 0);
+      for (auto &kv : send_by_rank) sendcnt[kv.first] = static_cast<int>(kv.second.size());
+      for (auto &kv : recv_by_rank) recvexp[kv.first] = static_cast<int>(kv.second.size());
+      MPI_Alltoall(sendcnt.data(), 1, MPI_INT, got.data(), 1, MPI_INT, MPI_COMM_WORLD);
+      int nbad_cnt = 0;
+      for (int r=0; r<nranks; ++r) {
+        if (got[r] != recvexp[r]) {
+          std::cout << "### RANKPACK rank " << my_rank << " cycle " << pmc->ncycle
+                    << ": from rank " << r << " expect " << recvexp[r] << " entries, peer sends "
+                    << got[r] << std::endl;
+          ++nbad_cnt;
+        }
+      }
+      int tot[2] = {nbad_rank, nbad_cnt};
+      MPI_Allreduce(MPI_IN_PLACE, tot, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      if (my_rank == 0) {
+        std::cout << "### RANKPACK audit cycle " << pmc->ncycle << ": stale nghbr ranks " << tot[0]
+                  << ", per-peer count mismatches " << tot[1] << std::endl;
+      }
+      if (ckmode >= 2 && (tot[0] > 0 || tot[1] > 0)) {
+        std::cout << std::flush;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+      }
+    }
+  }
+
   // One-shot peer-to-peer header exchange: learn the order in which each peer
   // packs entries destined for this rank, so the per-step path can drop the
   // header message entirely. tag=2 avoids the payload tag=1.

@@ -252,6 +252,30 @@ def test_orszag_tang_constraints_and_decomposition():
     assert _l1(sa, _state("rt_oti"), 0) < 5.0e-3
 
 
+@pytest.mark.parametrize("d4", ["offset", "average"])
+def test_periodic_charge_decomposition(d4):
+    """07 v2.15 §4.1 item F-1/F-4: periodic OT with in-plane E (bz_ot = 0.3) on 1x64^2,
+    4x32^2 and 16x16^2 MeshBlocks. After 8 and 32 cycles the total charge stays at
+    roundoff, and the states are bitwise identical across decompositions (F-A dE_c and
+    F-B solve-tuple ghost exchanges)."""
+    for nlim in (8, 32):
+        ref = None
+        for nb in (64, 32, 16):
+            name = "rt_pq%s%d_%d" % (d4[0], nb, nlim)
+            r = _run(name, ["<problem>", "bz_ot = 0.3", "<mhd>", "resistive_d4 = " + d4],
+                     _OT + ["meshblock/nx1=%d" % nb, "meshblock/nx2=%d" % nb,
+                            "mhd/resistive_sigma=100", "time/nlim=%d" % nlim])
+            assert r["cycle"] == nlim and r["max_abs_q"] > 0.1
+            assert abs(r["charge"]) < 1e-14 and abs(r["charge_boundary"]) < 1e-14, name
+            assert r["max_divb"] < 1e-12
+            assert r["newton_fail"] == 0
+            s = _state(name)
+            if ref is None:
+                ref = s
+            else:
+                assert s == ref, "%s: state differs from 1 MeshBlock" % name
+
+
 def _smr(x1, x2):
     return ["<mesh_refinement>", "refinement = static", "<refined_region1>", "level = 1",
             "x1min = %g" % x1[0], "x1max = %g" % x1[1], "x2min = %g" % x2[0],

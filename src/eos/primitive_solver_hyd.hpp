@@ -431,6 +431,12 @@ class PrimitiveSolverHydro {
   static constexpr int kCeilN = 0, kCeilSx = 1, kCeilEn = 4, kCeilM = 5, kCeilMb = 6;
   static constexpr int kCeilRmax = 7, kCeilNear = 8, kCeilNnear = 11, kCeilLen = 12;
   DvceArray1D<Real> ceil_acc;
+  // c2p-det (user 2026-12-05; magweb C-116: a parallel_reduce with this large a functor runs
+  // non-deterministically on PVC): pshyd_c2p is a parallel_for writing each cell's tally
+  // contributions to c2p_red_, reduced afterwards by a small functor; errors are counted by
+  // atomic_fetch_add on c2p_err_ (the print gated exactly at errcap).
+  DvceArray2D<Real> c2p_red_;
+  DvceArray1D<int> c2p_err_;
   Real ceil_stage[4][kCeilLen];
   Real ceil_cum[kCeilLen] = {};
 
@@ -2510,11 +2516,18 @@ class PrimitiveSolverHydro {
     Real de_nden = 0.0, de_nent_c = 0.0, de_dE_c = 0.0;
     Real crn_c = 0.0, crt_c = 0.0, crx_c = 0.0, cdy_c = 0.0, cmb_c = 0.0, cmu_c = 0.0;
     Real mba_c = 0.0, cmt_c = 0.0, cmh_c = 0.0, mrf_c = 0.0;
-    Kokkos::parallel_reduce("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
-    KOKKOS_LAMBDA(const int &idx, int &sumerrs, Real &dE_r, Real &dPx_r, Real &dPy_r,
-                  Real &dPz_r, Real &dEraw_r, Real &nden_r, Real &nent_r, Real &dede_r,
-                  Real &crn_r, Real &crt_r, Real &crx_r, Real &cdy_r, Real &cmb_r,
-                  Real &cmu_r, Real &mba_r, Real &cmt_r, Real &cmh_r, Real &mrf_r) {
+    // c2p-det: the scratch for the 18 Real tallies (one column per cell) and the error counter
+    constexpr int kC2PRed = 18;
+    if (c2p_red_.extent_int(0) < nmkji) c2p_red_ = DvceArray2D<Real>("c2p_red", nmkji, kC2PRed);
+    if (c2p_err_.extent_int(0) < 1) c2p_err_ = DvceArray1D<int>("c2p_err", 1);
+    Kokkos::deep_copy(c2p_err_, 0);
+    auto red_ = c2p_red_;
+    auto errv_ = c2p_err_;
+    Kokkos::parallel_for("pshyd_c2p",Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+    KOKKOS_LAMBDA(const int &idx) {
+      Real dE_r = 0.0, dPx_r = 0.0, dPy_r = 0.0, dPz_r = 0.0, dEraw_r = 0.0, nden_r = 0.0, nent_r = 0.0, dede_r = 0.0, crn_r = 0.0, crt_r = 0.0, crx_r = 0.0, cdy_r = 0.0, cmb_r = 0.0, cmu_r = 0.0, mba_r = 0.0, cmt_r = 0.0, cmh_r = 0.0, mrf_r = 0.0;
+      // the cell body, unchanged except for the error counter: its early returns end the cell
+      auto c2p_cell = [&]() {
       int m = (idx)/nkji;
       int k = (idx - m*nkji)/nji;
       int j = (idx - m*nkji - k*nji)/ni;
@@ -2668,8 +2681,9 @@ class PrimitiveSolverHydro {
           Kokkos::atomic_add(&ftl6v_(6), 1.0);   // rescued from FOFC by the rule
         }
       } else if (!floors_only) {
-        if (result.error != Primitive::Error::SUCCESS && (nerrs_ + sumerrs < errcap_)) {
-          sumerrs++;
+        int eprev = -1;   // c2p-det: errors counted by atomic_fetch_add (all of them)
+        if (result.error != Primitive::Error::SUCCESS) eprev = Kokkos::atomic_fetch_add(&errv_(0), 1);
+        if (eprev >= 0 && (nerrs_ + eprev < errcap_)) {
           // Find out where the point went bad and report a bunch of information about it.
           Real &x1min = size.d_view(m).x1min;
           Real &x1max = size.d_view(m).x1max;
@@ -2717,11 +2731,11 @@ class PrimitiveSolverHydro {
                  adm.vK_dd(m, 0, 2, k, j, i),
                  adm.vK_dd(m, 1, 1, k, j, i), adm.vK_dd(m, 1, 2, k, j, i),
                  adm.vK_dd(m, 2, 2, k, j, i));
-          if (nerrs_ + sumerrs == errcap_) {
+          if (nerrs_ + eprev + 1 == errcap_) {
             Kokkos::printf("%d C2P errors have been detected on rank %d."
                    "All future C2P errors\n"
                    "on this rank will be suppressed. Fix your code!\n",
-                   nerrs_ + sumerrs,rank);
+                   nerrs_ + eprev + 1,rank);
           }
         }
         bool de_write = false;
@@ -3265,13 +3279,52 @@ class PrimitiveSolverHydro {
                                               256*crec);
         }
       }
-    }, Kokkos::Sum<int>(count_errs), Kokkos::Sum<Real>(dE_tally), Kokkos::Sum<Real>(dPx_tally),
-       Kokkos::Sum<Real>(dPy_tally), Kokkos::Sum<Real>(dPz_tally),
-       Kokkos::Sum<Real>(dEraw_tally), Kokkos::Sum<Real>(de_nden),
-       Kokkos::Sum<Real>(de_nent_c), Kokkos::Sum<Real>(de_dE_c), Kokkos::Sum<Real>(crn_c),
-       Kokkos::Sum<Real>(crt_c), Kokkos::Sum<Real>(crx_c), Kokkos::Sum<Real>(cdy_c),
-       Kokkos::Sum<Real>(cmb_c), Kokkos::Sum<Real>(cmu_c), Kokkos::Sum<Real>(mba_c),
-       Kokkos::Sum<Real>(cmt_c), Kokkos::Sum<Real>(cmh_c), Kokkos::Sum<Real>(mrf_c));
+      };   // c2p_cell
+      c2p_cell();
+      red_(idx, 0) = dE_r;
+      red_(idx, 1) = dPx_r;
+      red_(idx, 2) = dPy_r;
+      red_(idx, 3) = dPz_r;
+      red_(idx, 4) = dEraw_r;
+      red_(idx, 5) = nden_r;
+      red_(idx, 6) = nent_r;
+      red_(idx, 7) = dede_r;
+      red_(idx, 8) = crn_r;
+      red_(idx, 9) = crt_r;
+      red_(idx, 10) = crx_r;
+      red_(idx, 11) = cdy_r;
+      red_(idx, 12) = cmb_r;
+      red_(idx, 13) = cmu_r;
+      red_(idx, 14) = mba_r;
+      red_(idx, 15) = cmt_r;
+      red_(idx, 16) = cmh_r;
+      red_(idx, 17) = mrf_r;
+    });
+    {  // c2p-det: the error count, then the tallies by a small-functor reduce (deterministic)
+      auto he = Kokkos::create_mirror_view_and_copy(HostMemSpace(), errv_);
+      count_errs = he(0);
+    }
+    Kokkos::parallel_reduce("pshyd_c2p_tally", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+    KOKKOS_LAMBDA(const int &idx, Real &a0, Real &a1, Real &a2, Real &a3, Real &a4, Real &a5, Real &a6, Real &a7, Real &a8, Real &a9, Real &a10, Real &a11, Real &a12, Real &a13, Real &a14, Real &a15, Real &a16, Real &a17) {
+      a0 += red_(idx, 0);
+      a1 += red_(idx, 1);
+      a2 += red_(idx, 2);
+      a3 += red_(idx, 3);
+      a4 += red_(idx, 4);
+      a5 += red_(idx, 5);
+      a6 += red_(idx, 6);
+      a7 += red_(idx, 7);
+      a8 += red_(idx, 8);
+      a9 += red_(idx, 9);
+      a10 += red_(idx, 10);
+      a11 += red_(idx, 11);
+      a12 += red_(idx, 12);
+      a13 += red_(idx, 13);
+      a14 += red_(idx, 14);
+      a15 += red_(idx, 15);
+      a16 += red_(idx, 16);
+      a17 += red_(idx, 17);
+    }, Kokkos::Sum<Real>(dE_tally), Kokkos::Sum<Real>(dPx_tally), Kokkos::Sum<Real>(dPy_tally), Kokkos::Sum<Real>(dPz_tally), Kokkos::Sum<Real>(dEraw_tally), Kokkos::Sum<Real>(de_nden), Kokkos::Sum<Real>(de_nent_c), Kokkos::Sum<Real>(de_dE_c), Kokkos::Sum<Real>(crn_c), Kokkos::Sum<Real>(crt_c), Kokkos::Sum<Real>(crx_c), Kokkos::Sum<Real>(cdy_c), Kokkos::Sum<Real>(cmb_c), Kokkos::Sum<Real>(cmu_c), Kokkos::Sum<Real>(mba_c), Kokkos::Sum<Real>(cmt_c), Kokkos::Sum<Real>(cmh_c), Kokkos::Sum<Real>(mrf_c));
     if (crec_) {
       crec_n += crn_c; crec_dtau += crt_c; crec_ds += crx_c; crec_dtau_total += crt_c;
       crec_ddy_stage += cdy_c; crec_hot += cmh_c;
@@ -3291,7 +3344,8 @@ class PrimitiveSolverHydro {
       ps.GetEOSMutable().SetPrimitiveFloorFailure(prim_failure);
       ps.GetEOSMutable().SetConservedFloorFailure(cons_failure);
     } else {
-      nerrs += count_errs;
+      // c2p-det: count_errs now counts every failure; nerrs stays the reported count (<= errcap)
+      nerrs = std::min<unsigned int>(nerrs + static_cast<unsigned int>(count_errs), errcap);
       // Ordinary (non-atomic) accumulation on this rank's single controlling host
       // thread: deterministic, since each call's own reduction above is deterministic
       // and this simply adds that one already-combined result once, in the fixed

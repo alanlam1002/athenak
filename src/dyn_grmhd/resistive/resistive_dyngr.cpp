@@ -150,6 +150,11 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
   esrc_fname = pin->GetString("job", "basename") + ".esrc.r"
                + std::to_string(global_variable::my_rank);
   hist_next = pp->pmesh->time + hist_dt;
+  dup_fname = pin->GetString("job", "basename") + ".rdup.txt";
+  pgen_label = pin->GetOrAddString("problem", "pgen_name", "none");
+  if (pin->DoesParameterExist("problem", "test")) {
+    pgen_label += " (test = " + pin->GetString("problem", "test") + ")";
+  }
 
   pbval_e = new MeshBoundaryValuesFC(pp, pin);
   pbval_e->InitializeBuffers(3);
@@ -173,6 +178,9 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     pbval_fb[r] = new MeshBoundaryValuesCC(pp, pin, false);
     pbval_fb[r]->InitializeBuffers(nfb);
   }
+  Kokkos::realloc(dupbuf, nmb, 6, n3, n2, n1);
+  pbval_dup = new MeshBoundaryValuesCC(pp, pin, false);
+  pbval_dup->InitializeBuffers(6);
 
   if (multilevel) {
     int nc1 = indcs.cnx1 + 2*indcs.ng;
@@ -185,6 +193,7 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     // sent to coarser neighbours by PackAndSendCC and received from them; never read
     // (the F-B unpack skips coarse/fine ghosts)
     Kokkos::realloc(coarse_fbbuf, nmb, nfb, nc3, nc2, nc1);
+    Kokkos::realloc(coarse_dupbuf, nmb, 6, nc3, nc2, nc1);
     // e0 is LayoutRight (nmb,n3,n2,n1[+1]): the same memory read as (nmb,1,n3,n2,n1[+1])
     e0_alias.x1f = DvceArray5D<Real>(e0.x1f.data(), nmb, 1, n3, n2, n1+1);
     e0_alias.x2f = DvceArray5D<Real>(e0.x2f.data(), nmb, 1, n3, n2+1, n1);
@@ -203,6 +212,7 @@ ResistiveDynGR::~ResistiveDynGR() {
   delete pbval_ep2;
   for (int r = 0; r < kNDoff; ++r) delete pbval_doff[r];
   for (int r = 0; r < kNFB; ++r) delete pbval_fb[r];
+  delete pbval_dup;
   for (int r = 0; r < kNSync; ++r) delete psync[r];
 }
 
@@ -479,6 +489,161 @@ void ResistiveDynGR::ExchangeEBlocking() {
     Fatal(__LINE__, "resistive: blocking E~ exchange did not complete");
   }
   ApplyBCsE(nullptr, 0);
+}
+
+//----------------------------------------------------------------------------------------
+//! Item G (07 v2.17 §4.1). A face shared by two same-level blocks (or wrapped by a
+//! periodic boundary) is stored twice: as the high face (ie+1/je+1/ke+1) of the low-side
+//! block and as the low face (is/js/ks) of the high-side block. The low-face copy is
+//! canonical. Each cell's low-face values (E~, B) are exchanged as a cell-centred tuple,
+//! so ghost cell ie+1 (je+1, ke+1) holds the neighbour's is (js, ks) faces.
+//! kDupInit: pass 0 counts and overwrites E~ and B, pass 1 recounts (must be 0).
+
+bool ResistiveDynGR::SyncDuplicated(DupMode mode, int64_t cnt_out[2], Real mx_out[2]) {
+  auto *pm = pmy_pack->pmesh;
+  auto &indcs = pm->mb_indcs;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int n3 = dupbuf.extent_int(2), n2 = dupbuf.extent_int(3);
+  const int n1 = dupbuf.extent_int(4);
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, ks = indcs.ks;
+  const int je = (indcs.nx2 > 1) ? indcs.je : js;
+  const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
+  const int nd = pm->three_d ? 3 : (pm->multi_d ? 2 : 1);
+  auto buf = dupbuf;
+  auto e = e0;
+  auto b = pmy_pack->pmhd->b0;
+  auto &nghbr = pmy_pack->pmb->nghbr;
+  auto &mblev = pmy_pack->pmb->mb_lev;
+  const int npass = (mode == kDupInit) ? 2 : 1;
+  int64_t cnt[2][2] = {{0, 0}, {0, 0}};  // [pass][E, B]
+  Real dmax[2][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};  // [pass][E, B, max|B|]
+  for (int pass = 0; pass < npass; ++pass) {
+    par_for("resist_gsync_pack", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      buf(m, 0, k, j, i) = e.x1f(m, k, j, i);
+      buf(m, 1, k, j, i) = e.x2f(m, k, j, i);
+      buf(m, 2, k, j, i) = e.x3f(m, k, j, i);
+      buf(m, 3, k, j, i) = b.x1f(m, k, j, i);
+      buf(m, 4, k, j, i) = b.x2f(m, k, j, i);
+      buf(m, 5, k, j, i) = b.x3f(m, k, j, i);
+    });
+    pbval_dup->InitRecv(6);
+    pbval_dup->PackAndSendCC(dupbuf, coarse_dupbuf);
+    pbval_dup->ClearSend();
+    pbval_dup->ClearRecv();
+    if (pbval_dup->RecvAndUnpackCC(dupbuf, coarse_dupbuf) != TaskStatus::complete) {
+      Fatal(__LINE__, "resistive: blocking duplicated-face exchange did not complete");
+    }
+    for (int d = 0; d < nd; ++d) {
+      // outer face neighbour (subface 0): x1 4, x2 12, x3 28 (mesh/nghbr_index.hpp)
+      const int nn = (d == 0) ? 4 : ((d == 1) ? 12 : 28);
+      const int na = (d == 2) ? (je - js + 1) : (ke - ks + 1);
+      const int nb = (d == 0) ? (je - js + 1) : (ie - is + 1);
+      for (int fld = 0; fld < 2; ++fld) {
+        int64_t c = 0;
+        Real dm = 0.0, bm = 0.0;
+        const bool ef = (fld == 0);
+        Kokkos::parallel_reduce("resist_gsync",
+            Kokkos::RangePolicy<>(DevExeSpace(), 0, (nmb1 + 1)*na*nb),
+        KOKKOS_LAMBDA(const int idx, int64_t &cc, Real &mm, Real &bb) {
+          const int m = idx/(na*nb);
+          const int p = (idx - m*na*nb)/nb;
+          const int q = idx - m*na*nb - p*nb;
+          if (nghbr.d_view(m, nn).gid < 0 || nghbr.d_view(m, nn).lev != mblev.d_view(m)) {
+            return;
+          }
+          int k, j, i;
+          if (d == 0) {
+            k = ks + p; j = js + q; i = ie + 1;
+          } else if (d == 1) {
+            k = ks + p; j = je + 1; i = is + q;
+          } else {
+            k = ke + 1; j = js + p; i = is + q;
+          }
+          const Real v = buf(m, (ef ? 0 : 3) + d, k, j, i);
+          Real *own;
+          if (d == 0) {
+            own = ef ? &e.x1f(m, k, j, i) : &b.x1f(m, k, j, i);
+          } else if (d == 1) {
+            own = ef ? &e.x2f(m, k, j, i) : &b.x2f(m, k, j, i);
+          } else {
+            own = ef ? &e.x3f(m, k, j, i) : &b.x3f(m, k, j, i);
+          }
+          if (!ef) bb = fmax(bb, fabs(v));
+          if (*own != v) {
+            cc += 1;
+            mm = fmax(mm, fabs(*own - v));
+          }
+        }, Kokkos::Sum<int64_t>(c), Kokkos::Max<Real>(dm), Kokkos::Max<Real>(bm));
+        cnt[pass][fld] += c;
+        dmax[pass][fld] = fmax(dmax[pass][fld], dm);
+        if (!ef) dmax[pass][2] = fmax(dmax[pass][2], bm);
+      }
+    }
+#if MPI_PARALLEL_ENABLED
+    MPI_Allreduce(MPI_IN_PLACE, &cnt[pass][0], 2, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &dmax[pass][0], 3, MPI_ATHENA_REAL, MPI_MAX,
+                  MPI_COMM_WORLD);
+#endif
+    if (mode != kDupInit || pass > 0) continue;
+    // B guard (07 v2.17): roundoff only; the pgen's initial B must be periodic
+    if (dmax[0][1] > 1.0e-12*dmax[0][2]) {
+      char msg[512];
+      std::snprintf(msg, sizeof(msg), "resistive item G: initial B not periodic on wrap "
+                    "faces (or not continuous across blocks): pgen %s, %" PRId64
+                    " duplicated B faces differ, max %.3e > 1e-12 max|B| = %.3e",
+                    pgen_label.c_str(), cnt[0][1], dmax[0][1], 1.0e-12*dmax[0][2]);
+      Fatal(__LINE__, msg);
+    }
+    // overwrite with the canonical copies
+    for (int d = 0; d < nd; ++d) {
+      const int nn = (d == 0) ? 4 : ((d == 1) ? 12 : 28);
+      const int na = (d == 2) ? (je - js + 1) : (ke - ks + 1);
+      const int nb = (d == 0) ? (je - js + 1) : (ie - is + 1);
+      par_for("resist_gsync_set", DevExeSpace(), 0, nmb1, 0, na-1, 0, nb-1,
+      KOKKOS_LAMBDA(int m, int p, int q) {
+        if (nghbr.d_view(m, nn).gid < 0 || nghbr.d_view(m, nn).lev != mblev.d_view(m)) {
+          return;
+        }
+        if (d == 0) {
+          e.x1f(m, ks+p, js+q, ie+1) = buf(m, 0, ks+p, js+q, ie+1);
+          b.x1f(m, ks+p, js+q, ie+1) = buf(m, 3, ks+p, js+q, ie+1);
+        } else if (d == 1) {
+          e.x2f(m, ks+p, je+1, is+q) = buf(m, 1, ks+p, je+1, is+q);
+          b.x2f(m, ks+p, je+1, is+q) = buf(m, 4, ks+p, je+1, is+q);
+        } else {
+          e.x3f(m, ke+1, js+p, is+q) = buf(m, 2, ke+1, js+p, is+q);
+          b.x3f(m, ke+1, js+p, is+q) = buf(m, 5, ke+1, js+p, is+q);
+        }
+      });
+    }
+  }
+  if (mode == kDupDiag) {
+    for (int f = 0; f < 2; ++f) {
+      cnt_out[f] = cnt[0][f];
+      mx_out[f] = dmax[0][f];
+    }
+    return false;
+  }
+  if (mode == kDupInit && (cnt[1][0] != 0 || cnt[1][1] != 0)) {
+    Fatal(__LINE__, "resistive: duplicated faces still differ after the item G sync");
+  }
+  if (global_variable::my_rank == 0) {
+    if (mode == kDupInit) {
+      std::printf("resistive item G: duplicated same-level faces after the pgen: "
+                  "pre-sync E~ %" PRId64 " (max %.3e), B %" PRId64 " (max %.3e, max|B| "
+                  "%.3e); post-sync E~ %" PRId64 ", B %" PRId64 "\n", cnt[0][0],
+                  dmax[0][0], cnt[0][1], dmax[0][1], dmax[0][2], cnt[1][0], cnt[1][1]);
+    } else if (cnt[0][0] != 0 || cnt[0][1] != 0) {
+      std::printf("### WARNING resistive item G: duplicated same-level faces differ at "
+                  "the restart read (not overwritten): E~ %" PRId64 " (max %.3e), B %"
+                  PRId64 " (max %.3e)\n", cnt[0][0], dmax[0][0], cnt[0][1], dmax[0][1]);
+    } else {
+      std::printf("resistive item G: duplicated same-level faces at the restart read: "
+                  "E~ 0, B 0\n");
+    }
+  }
+  return (mode == kDupInit) && (cnt[0][1] != 0);
 }
 
 //----------------------------------------------------------------------------------------
@@ -1076,6 +1241,25 @@ void ResistiveDynGR::MaybeWriteHist(const Real t_end, const int cycle) {
   hist.Read(h);
   hist.Reset();
   if (params.Prototype()) MaybeWriteRLog(t_end, cycle);
+  if (params.dup_diag) {
+    int64_t dc[2];
+    Real dm[2];
+    SyncDuplicated(kDupDiag, dc, dm);
+    if (global_variable::my_rank == 0) {
+      FILE *fd = std::fopen(dup_fname.c_str(), dup_header ? "a" : "w");
+      if (fd != nullptr) {
+        std::fseek(fd, 0, SEEK_END);
+        if (std::ftell(fd) == 0) {
+          std::fprintf(fd, "# time cycle E_cnt E_max B_cnt B_max (item G duplicated "
+                           "same-level faces)\n");
+        }
+        std::fprintf(fd, "%.10e %d %" PRId64 " %.6e %" PRId64 " %.6e\n", t_end, cycle,
+                     dc[0], dm[0], dc[1], dm[1]);
+        std::fclose(fd);
+      }
+    }
+    dup_header = true;
+  }
   if (global_variable::my_rank != 0) return;
   // a new run overwrites, a restart appends (header only if the file is new)
   FILE *fp = std::fopen(hist_fname.c_str(), hist_header ? "a" : "w");
@@ -1233,6 +1417,8 @@ void ResistiveDynGR::UnpackRestartState(const char *buf, const std::size_t size)
   hist_header = true;  // continue the run's rhist file (and rlog/rfail, if present)
   rlog_header = true;
   rfail_header = true;
+  dup_header = true;
+  restarted = true;
 }
 
 }  // namespace resistive

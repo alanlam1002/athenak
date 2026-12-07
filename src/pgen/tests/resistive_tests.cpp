@@ -105,6 +105,7 @@ struct RTest {
   // harris sheet
   Real ash, ly, eps, lam;
   bool xpoint;
+  int nimg;  // perturbation summed over the periodic y-images n = -nimg..nimg
   // KH double shear layer (Mignone et al. 2019 §5.6): v_sh, a, rho_h, rho_l, A0, alpha,
   // B = (bxkh, 0, bzkh)
   Real vsh, akh, rhoh, rhol, a0kh, alkh, bxkh, bzkh;
@@ -229,12 +230,16 @@ struct RTest {
     if (type == kHarris) {
       const Real y1 = -0.25*ly, y2 = 0.25*ly;
       Real a = b0*(ash*log(cosh((y - y1)/ash)) - ash*log(cosh((y - y2)/ash)) - y);
-      if (xpoint) {
-        a += eps*b0*lam*(exp(-(x*x + (y - y1)*(y - y1))/(lam*lam)) -
-                         exp(-(x*x + (y - y2)*(y - y2))/(lam*lam)));
-      } else {
-        a += eps*b0*ash*cos(kx*x)*(1.0/cosh((y - y1)/ash) - 1.0/cosh((y - y2)/ash));
+      Real p = 0.0;
+      for (int n = -nimg; n <= nimg; ++n) {
+        const Real d1 = y - y1 - n*ly, d2 = y - y2 - n*ly;
+        if (xpoint) {
+          p += exp(-(x*x + d1*d1)/(lam*lam)) - exp(-(x*x + d2*d2)/(lam*lam));
+        } else {
+          p += 1.0/cosh(d1/ash) - 1.0/cosh(d2/ash);
+        }
       }
+      a += xpoint ? eps*b0*lam*p : eps*b0*ash*cos(kx*x)*p;
       return a;
     }
     const Real tpi = 2.0*M_PI;
@@ -598,6 +603,17 @@ void ProblemGenerator::ResistiveTests(ParameterInput *pin, const bool restart) {
   rt.eps = pin->GetOrAddReal("problem", "eps", 1.0e-3);
   rt.lam = pin->GetOrAddReal("problem", "lam", 0.1);
   rt.xpoint = (pin->GetOrAddString("problem", "pert", "mode") == "xpoint");
+  // 07 v2.17 item G: periodic y-images of the perturbation; the first omitted image term
+  // is below 1e-16 of the leading term (Gaussian exp(-((N+1/4) L_y/lam)^2), sech
+  // 2 exp(-(N+1/4) L_y/a))
+  rt.nimg = 0;
+  if (rt.type == kHarris) {
+    auto tail = [&](int n) {
+      const Real s = (n + 0.25)*ly;
+      return rt.xpoint ? exp(-(s/rt.lam)*(s/rt.lam)) : 2.0*exp(-s/rt.ash);
+    };
+    while (tail(rt.nimg) >= 1.0e-16) ++rt.nimg;
+  }
   rt.vsh = pin->GetOrAddReal("problem", "v_sh", 0.5);
   rt.akh = pin->GetOrAddReal("problem", "a_kh", 1.0e-2);
   rt.rhoh = pin->GetOrAddReal("problem", "rho_h", 1.0);

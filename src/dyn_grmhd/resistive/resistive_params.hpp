@@ -35,6 +35,8 @@
 //!   resistive_implicit_residual = c2p|momentum (decision 10 B: g or Mignone Eq. 56 f)
 //!   sigma_max              = FLT_MAX (decision 10 A: rho >= B^2/sigma_max after c2p)
 //!   resistive_hist_dt      = -1 (K5-run histogram interval; <= 0: hst output dt)
+//!   resistive_dup_diag     = false (item G: duplicated-face E~/B mismatches at each
+//!                                   histogram output, <basename>.rdup.txt)
 
 #include <string>
 
@@ -67,6 +69,7 @@ struct ResistiveParams {
   ImplicitResidual implicit_residual = ImplicitResidual::c2p;
   Real sigma_max = 0.0;   // <mhd> sigma_max: fluid density floor rho >= B^2/sigma_max
   Real hist_dt = -1.0;    // K5-run histogram output interval
+  bool dup_diag = false;  // item G drift diagnostic
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default, 07 v2.9); d4 default offset
   // (DECISIONS 25)
   bool floor_accept = true;

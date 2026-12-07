@@ -343,6 +343,24 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
   if (stage == 0) {
     // driver initialisation (after the pgen and the U/B exchange): sync E~ ghosts
     presist->CheckConstantMetric();
+    // item G (07 v2.17 §4.1): canonical duplicated E~ and B faces after the pgen (B
+    // ghosts re-exchanged if B changed); a restart read is only checked
+    if (presist->restarted) {
+      presist->SyncDuplicated(resistive::ResistiveDynGR::kDupRestart);
+    } else if (presist->SyncDuplicated(resistive::ResistiveDynGR::kDupInit)) {
+      auto *pmhd = pmy_pack->pmhd;
+      (void) pmhd->RestrictU(d, 0);
+      (void) pmhd->RestrictB(d, 0);
+      (void) pmhd->InitRecv(d, -1);
+      (void) pmhd->SendU(d, 0);
+      (void) pmhd->SendB(d, 0);
+      (void) pmhd->ClearSend(d, -1);
+      (void) pmhd->ClearRecv(d, -1);
+      (void) pmhd->RecvU(d, 0);
+      (void) pmhd->RecvB(d, 0);
+      (void) pmhd->Prolongate(d, 0);
+      (void) pmhd->ApplyPhysicalBCs(d, 0);
+    }
     presist->ExchangeEBlocking();
     // the in-list c2p does the split and the F-A exchange as separate tasks (MHD_RD4,
     // MHD_RRecvDoff); here they run in place (also syncs the pgen/restart dE_c)

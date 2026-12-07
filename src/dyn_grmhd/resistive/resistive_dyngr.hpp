@@ -107,6 +107,11 @@ class ResistiveDynGR {
   MeshBoundaryValuesCC *pbval_fb[kNFB] = {nullptr, nullptr, nullptr};
   DvceArray5D<Real> fbbuf = DvceArray5D<Real>("resist_fbbuf", 1, 1, 1, 1, 1);
   DvceArray5D<Real> coarse_fbbuf = DvceArray5D<Real>("resist_cfbbuf", 1, 1, 1, 1, 1);
+  // item G duplicated-face exchange (own boundary object: also used inside the task
+  // list by the drift diagnostic)
+  MeshBoundaryValuesCC *pbval_dup = nullptr;
+  DvceArray5D<Real> dupbuf = DvceArray5D<Real>("resist_dupbuf", 1, 1, 1, 1, 1);
+  DvceArray5D<Real> coarse_dupbuf = DvceArray5D<Real>("resist_cdupbuf", 1, 1, 1, 1, 1);
   static bool FBActive(int r, int stage, int nexp_stages);
   TaskStatus SendFB(int r);  // pack the tuple and send
   TaskStatus RecvFB(int r);  // receive; unpack into same-level ghost cells only
@@ -175,6 +180,15 @@ class ResistiveDynGR {
 
   // Blocking exchange of E~ ghost faces + physical BCs (initialisation and restart).
   void ExchangeEBlocking();
+  // Item G (07 v2.17 §4.1): a face shared by two same-level blocks (internal or periodic
+  // wrap) is stored twice; the canonical copy is the low face (is/js/ks) of the block on
+  // its high side. Blocking and collective. kDupInit (after the pgen): sets E~ and B to
+  // the canonical copies (aborts if a B mismatch exceeds 1e-12 max|B|), returns true if
+  // B changed. kDupRestart: counts and warns, never overwrites. kDupDiag: counts into
+  // cnt/mx (E~, B).
+  enum DupMode {kDupInit = 0, kDupRestart = 1, kDupDiag = 2};
+  bool SyncDuplicated(DupMode mode, int64_t cnt[2] = nullptr, Real mx[2] = nullptr);
+  bool restarted = false;  // set by UnpackRestartState
   // Adds sum_s a_twid[istage-2][s] dt R_s to E~ (all faces), as in IonNeutral.
   void AddImexSources(Driver *d, int istage);
   // Checks that the ADM metric is spatially uniform and static (Step 1a/2 scope).
@@ -227,6 +241,8 @@ class ResistiveDynGR {
   std::string rlog_fname, rfail_fname;
   bool rlog_header = false, rfail_header = false;
   std::string esrc_fname;
+  std::string dup_fname, pgen_label;
+  bool dup_header = false;
   TaskStatus SyncSend(int r);
   TaskStatus SyncRecv(int r);
   void RestrictE();

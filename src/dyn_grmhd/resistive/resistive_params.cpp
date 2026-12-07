@@ -35,7 +35,7 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_newton_tol", "resistive_newton_maxit", "resistive_allow_incomplete",
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
-    "resistive_fail_reason_cycles"};
+    "resistive_fail_reason_cycles", "resistive_dup_diag"};
   return keys;
 }
 
@@ -152,6 +152,8 @@ ResistiveParams ParseResistiveParams(ParameterInput *pin, const std::string &blo
   }
   // K5-run histogram output interval (<= 0: the dt of the first hst output, if any)
   rp.hist_dt = pin->GetOrAddReal(block, "resistive_hist_dt", -1.0);
+  // item G (07 v2.17 §4.1) drift diagnostic of duplicated faces at each rhist output
+  rp.dup_diag = pin->GetOrAddBoolean(block, "resistive_dup_diag", false);
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default since v2.9, DECISIONS 23)
   rp.floor_accept = pin->GetOrAddBoolean(block, "resistive_floor_accept", true);
   rp.floor_accept_tol = pin->GetOrAddReal(block, "resistive_floor_accept_tol", 1.0e-3);

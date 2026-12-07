@@ -80,7 +80,8 @@ def _cleanup():
     if os.environ.get("RESIST_KEEP", "0") == "1":
         return
     for pat in ["resist_*.athinput", "*.resist.dat", "*.state.*.txt", "rt_*.rst",
-                "rst", "rt_rr", "rt_*.hst", "rt_*.log", "rt_*.rhist.txt"]:
+                "rst", "rt_rr", "rt_gdupr", "rt_*.hst", "rt_*.log", "rt_*.rhist.txt",
+                "rt_*.rdup.txt"]:
         for fn in glob.glob(pat):
             if os.path.isdir(fn):
                 shutil.rmtree(fn)
@@ -461,6 +462,37 @@ def test_gr1_restart_bitwise():
     assert _state("rt_g1r") == _state("rt_rr/rt_g1r")
 
 
+def _rdup_rows(path):
+    with open(path) as f:
+        return [line.split() for line in f if not line.startswith("#")]
+
+
+def test_item_g_duplicated_faces():
+    """Item G (07 v2.17): duplicated same-level E~/B faces are canonical after the pgen,
+    stay identical (drift diagnostic) through the run, and are only checked (0) at a
+    restart read. GR1 em2d, 2 x 2 periodic MeshBlocks."""
+    keys = (["amp2 = 5.0e-4"] + _GR1 + ["<mhd>", "resistive_dup_diag = true",
+            "resistive_hist_dt = 0.1", "<output1>", "file_type = rst", "dt = 0.5"])
+    flags = ["mesh/nx1=64", "meshblock/nx1=32", "mesh/nx2=32", "meshblock/nx2=16",
+             "mesh/x2max=0.5", "mhd/resistive_sigma=10"]
+    proc = subprocess.run(_cmd("rt_gdup", keys, flags), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, universal_newlines=True)
+    _check(proc.stdout, proc.returncode)
+    assert "post-sync E~ 0, B 0" in proc.stdout, proc.stdout[-3000:]
+    rows = _rdup_rows("rt_gdup.rdup.txt")
+    assert len(rows) >= 9
+    assert all(r[2] == "0" and r[4] == "0" for r in rows), rows
+    os.makedirs("rt_gdupr", exist_ok=True)
+    proc = subprocess.run(_cmd("rt_gdup", restart=os.path.abspath(
+                          "rst/rt_gdup.00001.rst")), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, universal_newlines=True,
+                          cwd="rt_gdupr")
+    _check(proc.stdout, proc.returncode)
+    assert "at the restart read: E~ 0, B 0" in proc.stdout, proc.stdout[-3000:]
+    rows = _rdup_rows("rt_gdupr/rt_gdup.rdup.txt")
+    assert rows and all(r[2] == "0" and r[4] == "0" for r in rows), rows
+
+
 _TAB = ["table = inputs/tables/SFHo_reduced.athtab", "nscalars = 1", "use_NQT = false"]
 
 
@@ -637,7 +669,9 @@ def test_harris_bxk():
         rows = [ln.split() for ln in open(name + ".user.hst") if not ln.startswith("#")]
         os.remove(name + ".user.hst")
         amp.append(float(rows[0][7]))
-    assert abs(amp[0]/5.0e-4 - 1.0) < 0.02 and abs(amp[1]/amp[0] - 1.0) < 1e-5, amp
+    # row sampling: -2.0%; the periodic y-images of the perturbation (07 v2.17 item G)
+    # lower it by a further 5e-4 (the nearest image sheet, sech(L_y/(2a)))
+    assert abs(amp[0]/5.0e-4 - 1.0) < 0.025 and abs(amp[1]/amp[0] - 1.0) < 1e-5, amp
 
 
 @pytest.mark.skipif(not _HEAVY, reason="heavy (GPU): set RESIST_HEAVY=1")

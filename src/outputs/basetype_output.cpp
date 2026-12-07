@@ -502,6 +502,20 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
       }
     }
 
+    // DynGRMHD excision diagnostic (<mhd> exc_diag; R-306 addendum (b))
+    if (variable.compare("mhd_exc_diag") == 0) {
+      if (pm->pmb_pack->pdyngr == nullptr || !pm->pmb_pack->pdyngr->exc_diag_on) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "mhd_exc_diag output needs <mhd> exc_diag = true"
+                  << std::endl;
+        exit(EXIT_FAILURE);
+      }
+      const char *nm[5] = {"exc_floor", "exc_flux", "exc_alpha", "exc_tau_pre", "exc_D_pre"};
+      for (int v = 0; v < 5; ++v) {
+        outvars.emplace_back(nm[v], v, &(pm->pmb_pack->pdyngr->exc_diag));
+      }
+    }
+
     // DynGRMHD trace mismatch R and TT remainder T_ij (<dyn_grmhd> trace_diag; R-197)
     if (variable.compare("mhd_trace_diag") == 0) {
       if (pm->pmb_pack->pdyngr == nullptr ||

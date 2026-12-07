@@ -128,6 +128,7 @@ DynGRMHD* BuildDynGRMHD(MeshBlockPack *ppack, ParameterInput *pin) {
 DynGRMHD::DynGRMHD(MeshBlockPack *pp, ParameterInput *pin) :
     temperature("temperature",1,1,1,1,1),
     de_diag("de_diag",1,1,1,1,1),
+    exc_diag("exc_diag",1,1,1,1,1),
     pmy_pack(pp) {
   std::string rsolver = pin->GetString("mhd", "rsolver");
   if (rsolver.compare("llf") == 0) {
@@ -266,6 +267,11 @@ DynGRMHD::DynGRMHD(MeshBlockPack *pp, ParameterInput *pin) :
       // ratio and theta that the last C2P's flag came from (mass_closure.hpp)
       const bool shc = pin->GetOrAddBoolean("mhd", "shell_counters", false);
       Kokkos::realloc(de_diag, nmb, shc ? 16 : 13, ncells3, ncells2, ncells1);
+    }
+    // <mhd> exc_diag (debug; read without GetOrAdd, so the restart parameter copy is unchanged)
+    if (pin->DoesParameterExist("mhd", "exc_diag") && pin->GetBoolean("mhd", "exc_diag")) {
+      Kokkos::realloc(exc_diag, nmb, 5, ncells3, ncells2, ncells1);
+      exc_diag_on = true;
     }
   }
   pmclose = new mclose::MassClosure(pp, pin);
@@ -1001,6 +1007,22 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
   int n2m1 = (indcs.nx2 > 1)? (indcs.nx2 + 2*ng - 1) : 0;
   int n3m1 = (indcs.nx3 > 1)? (indcs.nx3 + 2*ng - 1) : 0;
   RefreshExcisionMasks();
+  if (exc_diag_on && pmy_pack->pcoord->coord_data.bh_excise) {   // <mhd> exc_diag (debug)
+    auto &xd = exc_diag;
+    auto &xfl = pmy_pack->pcoord->excision_floor;
+    auto &xfx = pmy_pack->pcoord->excision_flux;
+    auto &al = pmy_pack->padm->adm.alpha;
+    auto &u0 = pmy_pack->pmhd->u0;
+    const int nmb1 = pmy_pack->nmb_thispack - 1;
+    par_for("exc_diag", DevExeSpace(), 0, nmb1, 0, n3m1, 0, n2m1, 0, n1m1,
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+      xd(m, 0, k, j, i) = xfl(m, k, j, i) ? 1.0 : 0.0;
+      xd(m, 1, k, j, i) = xfx(m, k, j, i) ? 1.0 : 0.0;
+      xd(m, 2, k, j, i) = al(m, k, j, i);
+      xd(m, 3, k, j, i) = u0(m, IEN, k, j, i);
+      xd(m, 4, k, j, i) = u0(m, IDN, k, j, i);
+    });
+  }
   eos.de_stage = stage;   // dual_energy_diag per-stage slots only
   eos.MetricProbe(0, stage);   // R-072 item 1 (debug; off unless the probe is set)
   eos.MassLedgerPre(stage);

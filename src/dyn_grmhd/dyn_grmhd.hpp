@@ -403,6 +403,12 @@ class DynGRMHD {
   // <mhd> dual_energy_diag: per-cell switch maps (PrimitiveSolverHydro::de_diag; output
   // variable mhd_de_diag). 1x1 unless on.
   DvceArray5D<Real> de_diag;
+  // <mhd> exc_diag (debug, default off; R-306 addendum (b), C-315): at every C2P, right
+  // after the excision-mask refresh, the mask and the inputs the C2P sees: 0 excision_floor,
+  // 1 excision_flux, 2 adm.alpha, 3 tau (u0 IEN) before the inversion, 4 D (u0 IDN) before
+  // it. The last stage's values survive to the output (variable mhd_exc_diag). 1x1 unless on.
+  DvceArray5D<Real> exc_diag;
+  bool exc_diag_on = false;
 
  protected:
   MeshBlockPack *pmy_pack;  // ptr to MeshBlockPack containing this Hydro

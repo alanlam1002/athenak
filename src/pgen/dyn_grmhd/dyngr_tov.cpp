@@ -1118,6 +1118,21 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     // the key exists (default off), so decks without it keep their parameter dump.
     tde_deb.bind = pin->DoesParameterExist("problem", "amr_bind_policy") &&
                    pin->GetBoolean("problem", "amr_bind_policy");
+    // amr_bh_debris (R-306 item 3; tde_debris_refine.hpp): read only when the key exists
+    // (default off), so decks without it keep their parameter dump and the run is bitwise.
+    tde_deb.bhdeb = pin->DoesParameterExist("problem", "amr_bh_debris") &&
+                    pin->GetBoolean("problem", "amr_bh_debris");
+    if (tde_deb.bhdeb) {
+      auto rd = [&](const char *k, Real d) {
+        return pin->DoesParameterExist("problem", k) ? pin->GetReal("problem", k) : d;
+      };
+      tde_deb.lev_bh_debris = pin->DoesParameterExist("problem", "amr_level_bh_debris") ?
+                              pin->GetInteger("problem", "amr_level_bh_debris") : 5;
+      tde_deb.bhdeb_rwatch = rd("amr_bh_debris_rwatch", 2.0*tde_ref.rad_bh);
+      tde_deb.bhdeb_rho = rd("amr_bh_debris_rho", 1.0e-10*tde_deb.rho_ref);
+      tde_deb.bhdeb_dmrate = rd("amr_bh_debris_dmrate", 0.0);
+      tde_deb.bhdeb_release = rd("amr_bh_debris_release", 50.0);
+    }
     if (tde_deb.bind) {
       tde_deb.bind_eunb        = pin->GetReal("problem", "amr_bind_eunb");
       tde_deb.bind_r_unb       = pin->GetOrAddReal("problem", "amr_bind_r_unb", 30.0);

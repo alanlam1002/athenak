@@ -79,8 +79,25 @@ struct TDEDebrisParams {
   bool bind;                  // amr_bind_policy (R-257 item 3(ii))
   Real bind_eunb, bind_r_unb, bind_r_unb2, bind_r_zone, bind_width_cells;
   int bind_lev_unb1, bind_lev_unb2, bind_lev_min;
+  // R-306 (user 2026-12-07: "keep a fine hole if the debris falls straight into that coarse
+  // region (or accretion directly on BH)"): <problem> amr_bh_debris (default false). When on,
+  // the hole box (amr_radius_bh) is held at amr_level_bh_debris (default 5) instead of
+  // amr_level_bh while debris is near the hole: trigger (a) max rho within amr_bh_debris_rwatch
+  // (default 2 amr_radius_bh) of the hole >= amr_bh_debris_rho (default 1e-10 amr_rho_ref), or
+  // (b) the hole's mass growth rate dM_BH/dt >= amr_bh_debris_dmrate (default 0 = off).
+  // Release only after both have stayed below 1/10 of their thresholds for
+  // amr_bh_debris_release (default 50 M); the existing residence rule then applies.
+  bool bhdeb = false;
+  int lev_bh_debris = 5;
+  Real bhdeb_rwatch = 4.0, bhdeb_rho = 0.0, bhdeb_dmrate = 0.0, bhdeb_release = 50.0;
 };
 TDEDebrisParams tde_deb;
+// amr_bh_debris state (global scalars, identical on all ranks); saved in the restart as
+// <problem> amr_bh_debris_state = "active t_quiet mbh_last t_last" (written only when on)
+bool tde_bhdeb_active = false;
+Real tde_bhdeb_t_quiet = -1.0;   // time since which both triggers < 1/10 threshold (-1: not quiet)
+Real tde_bhdeb_mbh_last = -1.0, tde_bhdeb_t_last = -1.0;
+std::string tde_bhdeb_rst_state;
 
 // residence (C-233): key (lx1, lx2, lx3, level) -> the first check at which it existed, on the
 // fine-step clock tde_deb_clock (R-301): the clock advances by fine_per_cycle per driver cycle
@@ -389,6 +406,78 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
   const Real r2_bh = SQR(tde_ref.rad_bh), r2_bh_fine = SQR(tde_ref.rad_bh_fine);
   const Real rho_a = p.core_frac*p.rho_ref;
 
+  // amr_bh_debris (R-306 item 3): the triggers are exact global scalars (max, and M_BH from
+  // the CFC puncture, identical on all ranks), evaluated at this check, so every rank decides
+  // the same hole level.
+  int lev_bh_now = tde_ref.lev_bh;
+  if (p.bhdeb) {
+    if (!tde_bhdeb_rst_state.empty()) {
+      std::istringstream is(tde_bhdeb_rst_state);
+      int a = 0; is >> a >> tde_bhdeb_t_quiet >> tde_bhdeb_mbh_last >> tde_bhdeb_t_last;
+      tde_bhdeb_active = (a != 0);
+      tde_bhdeb_rst_state.clear();
+    }
+    auto &w0_ = pmbp->pmhd->w0;
+    auto &indcs = pmesh->mb_indcs;
+    const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+    const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+    const int nkji = nx3*nx2*nx1, nji = nx2*nx1;
+    const Real rw2 = SQR(p.bhdeb_rwatch);
+    const Real bx = xbh[0], by = xbh[1], bz = xbh[2];
+    Real rmax = 0.0;
+    Kokkos::parallel_reduce("tde_bhdeb_rho", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
+    KOKKOS_LAMBDA(const int idx, Real &mx) {
+      const int m = idx/nkji;
+      const int k = (idx - m*nkji)/nji;
+      const int j = (idx - m*nkji - k*nji)/nx1;
+      const int i = idx - m*nkji - k*nji - j*nx1;
+      const Real x = CellCenterX(i, nx1, size.d_view(m).x1min, size.d_view(m).x1max) - bx;
+      const Real y = CellCenterX(j, nx2, size.d_view(m).x2min, size.d_view(m).x2max) - by;
+      const Real z = CellCenterX(k, nx3, size.d_view(m).x3min, size.d_view(m).x3max) - bz;
+      if (x*x + y*y + z*z >= rw2) return;
+      const Real r = w0_(m, IDN, k + ks, j + js, i + is);
+      if (r > mx) mx = r;   // NaN never wins
+    }, Kokkos::Max<Real>(rmax));
+#if MPI_PARALLEL_ENABLED
+    MPI_Allreduce(MPI_IN_PLACE, &rmax, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    Real rate = 0.0;
+    const Real tnow = pmesh->time;
+    if (pmbp->pcfc != nullptr) {
+      const Real mbh = pmbp->pcfc->puncture_mass_;
+      if (tde_bhdeb_t_last >= 0.0 && tnow > tde_bhdeb_t_last) {
+        rate = (mbh - tde_bhdeb_mbh_last)/(tnow - tde_bhdeb_t_last);
+      }
+      tde_bhdeb_mbh_last = mbh; tde_bhdeb_t_last = tnow;
+    }
+    const bool on_a = rmax >= p.bhdeb_rho;
+    const bool on_b = (p.bhdeb_dmrate > 0.0) && (rate >= p.bhdeb_dmrate);
+    const bool loud = (rmax >= 0.1*p.bhdeb_rho) ||
+                      ((p.bhdeb_dmrate > 0.0) && (rate >= 0.1*p.bhdeb_dmrate));
+    const bool was = tde_bhdeb_active;
+    if (loud) {
+      tde_bhdeb_t_quiet = -1.0;
+    } else if (tde_bhdeb_t_quiet < 0.0) {
+      tde_bhdeb_t_quiet = tnow;
+    }
+    if (on_a || on_b) {
+      tde_bhdeb_active = true;
+    } else if (tde_bhdeb_active && tde_bhdeb_t_quiet >= 0.0 &&
+               tnow - tde_bhdeb_t_quiet >= p.bhdeb_release) {
+      tde_bhdeb_active = false;
+    }
+    if (tde_bhdeb_active) lev_bh_now = std::max(tde_ref.lev_bh, p.lev_bh_debris);
+    const bool every = (p.diag_ncycle > 0 && (pmesh->ncycle % p.diag_ncycle == 0));
+    if (global_variable::my_rank == 0 && (was != tde_bhdeb_active || every)) {
+      std::cout << std::setprecision(10) << "tde_bhdeb cycle=" << pmesh->ncycle << " time=" << tnow
+                << " rho_watch_max=" << rmax << " (thr " << p.bhdeb_rho << ") dMbh_dt=" << rate
+                << " (thr " << p.bhdeb_dmrate << ") t_quiet=" << tde_bhdeb_t_quiet
+                << " active=" << (tde_bhdeb_active ? 1 : 0) << " hole_level=" << lev_bh_now
+                << ((was != tde_bhdeb_active) ? (tde_bhdeb_active ? " SWITCH ON" : " SWITCH OFF") : "")
+                << std::setprecision(6) << std::endl;
+    }
+  }
+
   // residence (C-233): the first check cycle at which each block existed, for every block of
   // the mesh (identical on all ranks); a staged restart state is applied first
   if (!tde_deb_rst_state.empty()) TDEDebrisApplyResidence(pmesh);
@@ -412,7 +501,7 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
   // wants are clipped to the mesh's max level only when applied; a dry run reports
   // what deeper levels would need (sizing on runs with fewer levels)
   const int maxl = pmesh->max_level - pmesh->root_level;
-  const int topl = std::max({maxl, p.lev_core, p.lev_stream, tde_ref.lev_bh,
+  const int topl = std::max({maxl, p.lev_core, p.lev_stream, lev_bh_now,
                              (tde_ref.rad_bh_fine > 0.0) ? tde_ref.lev_bh_fine : 0});
   const int cap = apply ? maxl : topl;
   const int nl = topl + 1;
@@ -438,7 +527,7 @@ void TDERefineDebrisImpl(MeshBlockPack *pmbp, bool apply) {
     };
     const Real d2 = dist2(xbh[0], xbh[1], xbh[2]);
     int want_bh = -1;
-    if (d2 < r2_bh) want_bh = tde_ref.lev_bh;
+    if (d2 < r2_bh) want_bh = lev_bh_now;
     if (r2_bh_fine > 0.0 && d2 < r2_bh_fine) want_bh = std::max(want_bh, tde_ref.lev_bh_fine);
 
     n_nan += red(m, kDebNRed - 1);
@@ -579,6 +668,12 @@ void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin) {
               << std::endl;
   }
   pin->SetString("problem", "amr_residence_state", os.str());
+  if (tde_deb.bhdeb) {   // amr_bh_debris (R-306): written only when on
+    std::ostringstream ob;
+    ob << std::setprecision(17) << (tde_bhdeb_active ? 1 : 0) << " " << tde_bhdeb_t_quiet << " "
+       << tde_bhdeb_mbh_last << " " << tde_bhdeb_t_last;
+    pin->SetString("problem", "amr_bh_debris_state", ob.str());
+  }
 }
 
 //! \fn void TDEDebrisStageResidence(ParameterInput *pin, bool restart)
@@ -588,6 +683,10 @@ void TDEDebrisStageResidence(ParameterInput *pin, bool restart) {
   if (restart && pin->DoesParameterExist("problem", "amr_residence_state")) {
     tde_deb_rst_state = pin->GetString("problem", "amr_residence_state");
     if (tde_deb_rst_state.empty()) tde_deb_rst_state = " ";   // unreadable -> warning
+  }
+  tde_bhdeb_rst_state.clear();
+  if (restart && tde_deb.bhdeb && pin->DoesParameterExist("problem", "amr_bh_debris_state")) {
+    tde_bhdeb_rst_state = pin->GetString("problem", "amr_bh_debris_state");
   }
 }
 

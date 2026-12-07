@@ -31,6 +31,8 @@ RUNS = {
     'c340_P10_dx32': dict(segs=f'{R}/c340_p10/P32', tp=459.8, rp=10.0, dx='1/32', note='R-303 (iii): P10 science deck, 1/32 partner of c340_P10_dx64, 2 nodes'),
     'c340_P10_dx64': dict(segs=f'{R}/c340_p10/P64', tp=459.8, rp=10.0, dx='1/64', note='R-303 (iii): P10 at dx 1/64 with 32^3 (same tree), 8 nodes'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
+    'c338_T4a0': dict(segs=f'{R}/c338_t4a0/s1,{R}/c338_t4a0/s2,{R}/c338_t4a0/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
+                      note='a = 0 twin of Kerr K-033 T4 (V5c flyby, beta 0.33, tilted into x-y), wip/kerr b35/b37; red outputs from s3; no trumpet geodesic overlay'),
     'c203_P10': dict(segs=f'{R}/c203_chain/L32_P10_r82', tp=459.8, rp=10.0, dx='1/32', note='P10 (no red outputs; animation only)'),
 }
 
@@ -69,7 +71,7 @@ def main():
         if a.anim:
             ad = f'{ANIM}/{n}'; os.makedirs(ad, exist_ok=True)
             rc = run([PY, f'{HERE}/anim_global_local.py', r['segs'], '--label', n, '--half', '40', '--rt', str(RT),
-                      '--periapsis', str(r['rp']), '--mesh', '0.4', '--out', ad], f'{ad}/anim.log')
+                      '--periapsis', str(r.get('anim_periapsis', r['rp'])), '--mesh', '0.4', '--out', ad], f'{ad}/anim.log')
             ent['anim_rc'] = rc; ent['anim_dir'] = ad
         man[n] = ent
         print(f'{n}: dashboard_rc={ent.get("dashboard_rc")} anim_rc={ent.get("anim_rc")}')

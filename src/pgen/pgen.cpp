@@ -172,6 +172,7 @@ ProblemGenerator::ProblemGenerator(ParameterInput *pin, Mesh *pm, IOWrapper resf
   adm::ADM* padm = pm->pmb_pack->padm;
   resistive::ResistiveDynGR* presist =
       (pm->pmb_pack->pdyngr != nullptr) ? pm->pmb_pack->pdyngr->presist : nullptr;
+  uint32_t rst_resist_ver = 0;  // resistive restart format version (4: + w0, T)
   z4c::Z4c* pz4c = pm->pmb_pack->pz4c;
   radiation::Radiation* prad=pm->pmb_pack->prad;
   TurbulenceDriver* pturb=pm->pmb_pack->pturb;
@@ -284,6 +285,7 @@ ProblemGenerator::ProblemGenerator(ParameterInput *pin, Mesh *pm, IOWrapper resf
     }
 #endif
     presist->UnpackRestartState(rdata.data(), rsize);
+    rst_resist_ver = resistive::ResistiveDynGR::RestartFileVersion(rhdr.data());
   }
 
   // root process reads size of CC and FC data arrays from restart file
@@ -336,6 +338,9 @@ ProblemGenerator::ProblemGenerator(ParameterInput *pin, Mesh *pm, IOWrapper resf
     data_size_ += nout1*nout2*(nout3+1)*sizeof(Real);    // resistive e0.x3f
     if (presist->params.Offset()) {
       data_size_ += nout1*nout2*nout3*3*sizeof(Real);    // resistive doff
+    }
+    if (rst_resist_ver >= 4) {
+      data_size_ += nout1*nout2*nout3*(nmhd + 1)*sizeof(Real);  // resistive w0, T
     }
   }
   if (prad != nullptr) {
@@ -588,6 +593,36 @@ ProblemGenerator::ProblemGenerator(ParameterInput *pin, Mesh *pm, IOWrapper resf
       offset_myrank += nout1*nout2*nout3*3*sizeof(Real);    // resistive doff
       myoffset = offset_myrank;
     }
+  }
+  if (presist != nullptr && rst_resist_ver >= 4) {
+    // c2p state w0 (+ scalars), temperature and u0 with ghosts, restored after the
+    // initial c2p (ResistiveDynGR::RestoreRestartPrims) for a bitwise continuation
+    Kokkos::realloc(ccin, nmb, nmhd + 1, nout3, nout2, nout1);
+    for (int m=0; m<noutmbs_max; ++m) {
+      if (m >= pm->nmb_thisrank) continue;
+      auto mbptr = Kokkos::subview(ccin, m, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
+                                   Kokkos::ALL);
+      size_t mbcnt = mbptr.size();
+      const bool sfr = single_file_per_rank;
+      size_t nr = (m < noutmbs_min) ?
+          resfile.Read_Reals_at_all(mbptr.data(), mbcnt, myoffset, sfr) :
+          resfile.Read_Reals_at(mbptr.data(), mbcnt, myoffset, sfr);
+      if (nr != mbcnt) {
+        std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                  << std::endl << "resistive w0/temperature not read correctly from "
+                  << "rst file, restart file is broken." << std::endl;
+        exit(EXIT_FAILURE);
+      }
+      myoffset += data_size;
+    }
+    presist->rst_wt = DvceArray5D<Real>("rst_wt", nmb, nmhd + 1, nout3, nout2, nout1);
+    Kokkos::deep_copy(presist->rst_wt, ccin);
+    presist->rst_u0 = DvceArray5D<Real>("rst_u0", nmb, nmhd, nout3, nout2, nout1);
+    Kokkos::deep_copy(presist->rst_u0, Kokkos::subview(pmhd->u0, std::make_pair(0,nmb),
+                      Kokkos::ALL, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL));
+    presist->rst_prims = true;
+    offset_myrank += nout1*nout2*nout3*(nmhd + 1)*sizeof(Real);  // resistive w0, T
+    myoffset = offset_myrank;
   }
 
   if (prad != nullptr) {
@@ -1096,6 +1131,8 @@ void ProblemGenerator::CallProblemGenerator(ParameterInput *pin, bool is_restart
     GaussLegendre(pin, is_restart);
   } else if (pgen_fun_name.compare("resistive_unit_tests") == 0) {
     ResistiveUnitTests(pin, is_restart);
+  } else if (pgen_fun_name.compare("resistive_gr") == 0) {
+    ResistiveGRTests(pin, is_restart);
   } else if (pgen_fun_name.compare("resistive_tests") == 0) {
     ResistiveTests(pin, is_restart);
 

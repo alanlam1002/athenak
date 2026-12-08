@@ -101,8 +101,10 @@ enum TaskName {
   MHD_RImplF,
   MHD_RD4,
   MHD_RRecvDoff,
+  MHD_RSrc,
   MHD_RClearS,
   MHD_RClearR,
+  MHD_RExcB,
   MHD_NTASKS,
 
   Z4c_Recv,

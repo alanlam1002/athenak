@@ -35,7 +35,7 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_newton_tol", "resistive_newton_maxit", "resistive_allow_incomplete",
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
-    "resistive_fail_reason_cycles", "resistive_dup_diag"};
+    "resistive_fail_reason_cycles", "resistive_dup_diag", "resistive_rexcise"};
   return keys;
 }
 

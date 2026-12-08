@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,8 @@
 #include "driver/driver.hpp"
 #include "bvals/bvals.hpp"
 #include "coordinates/adm.hpp"
+#include "coordinates/coordinates.hpp"
+#include "coordinates/cell_locations.hpp"
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
 #include "dyn_grmhd/dyn_grmhd.hpp"
@@ -64,6 +67,8 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     cwork("resist_cwork", 1, 1, 1, 1, 1),
     doff("resist_doff", 1, 1, 1, 1, 1),
     esrc("resist_esrc", 1, 1, 1, 1),
+    esav("resist_esav", 1, 1, 1, 1),
+    bsav("resist_bsav", 1, 1, 1, 1),
     pbval_e(nullptr), pbval_ei(nullptr), pbval_ep(nullptr), pbval_ep2(nullptr),
     psync{nullptr, nullptr, nullptr, nullptr},
     e0_alias("resist_e0a", 1, 1, 1, 1, 1),
@@ -117,6 +122,26 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
   Kokkos::realloc(cwork, nmb, kNWORK, n3, n2, n1);
   // dE_c = 0 at the pgen (no solve yet); a restart overwrites it
   if (params.Offset()) Kokkos::realloc(doff, nmb, 3, n3, n2, n1);
+  // A2 excision (07 v2.19 §4.1): inside the horizon of a non-Minkowski <coord> metric
+  {
+    auto &cd = pp->pcoord->coord_data;
+    excise = cd.bh_excise && !cd.is_minkowski;
+    if (excise) {
+      rexc = pin->DoesParameterExist("mhd", "resistive_rexcise")
+             ? pin->GetReal("mhd", "resistive_rexcise") : cd.rexcise;
+      const Real rh = 1.0 + sqrt(1.0 - cd.bh_spin*cd.bh_spin);
+      if (!(rexc > 0.0) || !(rexc < rh)) {
+        Fatal(__LINE__, "<mhd> resistive_rexcise must be in (0, r_H)");
+      }
+      Kokkos::realloc(exc, nmb, n3, n2, n1);
+      Kokkos::realloc(esav.x1f, nmb, n3, n2, n1+1);
+      Kokkos::realloc(esav.x2f, nmb, n3, n2+1, n1);
+      Kokkos::realloc(esav.x3f, nmb, n3+1, n2, n1);
+      Kokkos::realloc(bsav.x1f, nmb, n3, n2, n1+1);
+      Kokkos::realloc(bsav.x2f, nmb, n3, n2+1, n1);
+      Kokkos::realloc(bsav.x3f, nmb, n3+1, n2, n1);
+    }
+  }
   probe_cycles = ProbeCycles(pin);
   probe_base = pin->GetString("job", "basename");
   if (probe_cycles > 0) {
@@ -223,10 +248,10 @@ bool ResistiveDynGR::Probing() const {
   return probe_cycles > 0 && pmy_pack->pmesh->ncycle < probe_cycles;
 }
 
-void ResistiveDynGR::CheckConstantMetric() const {
+void ResistiveDynGR::CheckConstantMetric() {
   if (pmy_pack->padm->is_dynamic) {
     Fatal(__LINE__, "<mhd> resistive = true: a time-dependent ADM metric is not "
-          "supported yet (Step 3)");
+          "supported yet");
   }
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   int n1 = indcs.nx1 + 2*indcs.ng;
@@ -255,10 +280,70 @@ void ResistiveDynGR::CheckConstantMetric() const {
 #if MPI_PARALLEL_ENABLED
   MPI_Allreduce(MPI_IN_PLACE, &maxdev, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
 #endif
-  if (maxdev > 0.0) {
-    Fatal(__LINE__, "<mhd> resistive = true: the ADM metric must be spatially uniform "
-          "(coordinate source terms are not implemented on the resistive path yet)");
+  uniform_metric = !(maxdev > 0.0);
+  bool usr = false;
+  for (int f = 0; f < 6; ++f) {
+    usr = usr || (pmy_pack->pmesh->mesh_bcs[f] == BoundaryFlag::user);
   }
+  if (usr && user_bc_e == nullptr) {
+    Fatal(__LINE__, "<mhd> resistive = true: user (Dirichlet) mesh BCs need the pgen's "
+          "E~ ghost hook (ResistiveDynGR::user_bc_e)");
+  }
+  if (excise) {
+    BuildExcisionMask();
+    ExcCopy(pmy_pack->pmhd->b0, bsav);
+  }
+  if (global_variable::my_rank == 0) {
+    std::cout << "resistive: ADM metric " << (uniform_metric ? "uniform" : "non-uniform"
+              " (coordinate source terms on)") << "; excision "
+              << (excise ? "r_KS <= " + std::to_string(rexc) : std::string("off"))
+              << std::endl;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! A2: excision mask on all cells (incl. ghosts) from the cell-centre Kerr-Schild radius.
+void ResistiveDynGR::BuildExcisionMask() {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  const int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  int n1 = indcs.nx1 + 2*indcs.ng;
+  int n2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*indcs.ng) : 1;
+  int n3 = (indcs.nx3 > 1)? (indcs.nx3 + 2*indcs.ng) : 1;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  auto &size = pmy_pack->pmb->mb_size;
+  const Real spin = pmy_pack->pcoord->coord_data.bh_spin;
+  const Real rx = rexc;
+  auto exc_ = exc;
+  int nexc = 0;
+  Kokkos::parallel_reduce("resist_exc_mask",
+      Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, 0, 0, 0},
+                                             {nmb1 + 1, n3, n2, n1}),
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, int &cnt) {
+    const Real x = CellCenterX(i - is, nx1, size.d_view(m).x1min, size.d_view(m).x1max);
+    const Real y = CellCenterX(j - js, nx2, size.d_view(m).x2min, size.d_view(m).x2max);
+    const Real z = CellCenterX(k - ks, nx3, size.d_view(m).x3min, size.d_view(m).x3max);
+    const Real r2 = x*x + y*y + z*z, a2 = spin*spin;
+    const Real rks = sqrt(0.5*(r2 - a2 + sqrt((r2 - a2)*(r2 - a2) + 4.0*a2*z*z)));
+    exc_(m, k, j, i) = (rks <= rx) ? 1 : 0;
+    cnt += exc_(m, k, j, i);
+  }, Kokkos::Sum<int>(nexc));
+  // layer cells (Chebyshev distance 1-2 from an excised cell of this block) -> 2
+  const int dk = (n3 > 1) ? 2 : 0, dj = (n2 > 1) ? 2 : 0;
+  par_for("resist_exc_layer", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    if (exc_(m, k, j, i) == 1) return;
+    bool near = false;
+    for (int kk = k - dk; kk <= k + dk; ++kk) {
+      for (int jj = j - dj; jj <= j + dj; ++jj) {
+        for (int ii = i - 2; ii <= i + 2; ++ii) {
+          if (kk < 0 || kk >= n3 || jj < 0 || jj >= n2 || ii < 0 || ii >= n1) continue;
+          if (exc_(m, kk, jj, ii) == 1) near = true;
+        }
+      }
+    }
+    if (near) exc_(m, k, j, i) = 2;
+  });
 }
 
 //----------------------------------------------------------------------------------------
@@ -365,6 +450,8 @@ TaskStatus ResistiveDynGR::ClearRecv(Driver *d, int stage) {
 
 TaskStatus ResistiveDynGR::CopyE(Driver *d, int stage) {
   if (stage == 1) {
+    qacc_n[0] = qacc[0];
+    qacc_n[1] = qacc[1];
     Kokkos::deep_copy(DevExeSpace(), e1.x1f, e0.x1f);
     Kokkos::deep_copy(DevExeSpace(), e1.x2f, e0.x2f);
     Kokkos::deep_copy(DevExeSpace(), e1.x3f, e0.x3f);
@@ -461,6 +548,10 @@ TaskStatus ResistiveDynGR::ApplyBCsE(Driver *d, int stage) {
   ProlongE();
   if (pmy_pack->pmesh->strictly_periodic) return TaskStatus::complete;
   MeshBoundaryValues::BFieldBCs(pmy_pack, pbval_e->b_in, e0);
+  if (user_bc_e != nullptr) {
+    // A4 Dirichlet: the pgen sets U, W, B~ and E~ in the user-BC ghosts
+    user_bc_e(pmy_pack);
+  }
   return TaskStatus::complete;
 }
 TaskStatus ResistiveDynGR::ApplyBCsEP(Driver *d, int stage) {
@@ -732,6 +823,22 @@ void ResistiveDynGR::DoffBCs(const DvceArray5D<Real> &a, bool coarse) {
         if (f == BoundaryFlag::block || f == BoundaryFlag::periodic ||
             f == BoundaryFlag::shear_periodic || f == BoundaryFlag::undef) continue;
         const bool refl = (f == BoundaryFlag::reflect);
+        if (f == BoundaryFlag::user) {
+          // A4 Dirichlet ghosts carry dE_c = 0 (their U is the exact t = 0 state)
+          for (int g = 0; g < ng; ++g) {
+            const int ig = (side == 0) ? l - g - 1 : h + g + 1;
+            for (int n = 0; n < 3; ++n) {
+              if (d == 0) {
+                aa(m, n, p, q, ig) = 0.0;
+              } else if (d == 1) {
+                aa(m, n, p, ig, q) = 0.0;
+              } else {
+                aa(m, n, ig, p, q) = 0.0;
+              }
+            }
+          }
+          continue;
+        }
         for (int g = 0; g < ng; ++g) {
           const int ig = (side == 0) ? l - g - 1 : h + g + 1;
           const int ia = refl ? ((side == 0) ? l + g : h - g) : ((side == 0) ? l : h);
@@ -794,6 +901,8 @@ void ResistiveDynGR::BuildFBMask() {
   auto &nghbr = pmy_pack->pmb->nghbr;
   auto &mblev = pmy_pack->pmb->mb_lev;
   auto msk = fbmask;
+  const bool xon = excise;
+  auto exm = exc;
   const int is = indcs.is, ie = indcs.ie, js = indcs.js, ks = indcs.ks;
   const int je = (indcs.nx2 > 1) ? indcs.je : js;
   const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
@@ -810,6 +919,7 @@ void ResistiveDynGR::BuildFBMask() {
         f = 1;
       }
     }
+    if (xon && exm(m, k, j, i) == 1) f = 0;  // A2: excised cells keep their own tuple
     msk(m, k, j, i) = f;
   });
   fbmask_set = true;
@@ -907,14 +1017,19 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
   auto hf = hfld;
   const bool probe = Probing();
   auto pe = pedge;
+  const bool xon = excise;
+  auto exm = exc;
 
   for (int kk = 0; kk < 3; ++kk) {
     int il = is, iu = ie+1, jl = js, ju = je+1, kl = ks, ku = ke+1;
     if (kk == 0) iu = ie;
     if (kk == 1) ju = je;
     if (kk == 2) ku = ke;
-    par_for("resist_edge", DevExeSpace(), 0, nmb1, kl, ku, jl, ju, il, iu,
-    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    // A2: the DC variant (unsloped states and jumps where the 4x4 stencil touches an
+    // excised cell) is a compile-time branch, rerun only on those edges when excising, so
+    // the non-excised kernel is unchanged
+    auto edge = KOKKOS_LAMBDA(auto dct, int m, int k, int j, int i) {
+      constexpr bool kDC = decltype(dct)::value;
       const int act[3] = {act0, act1, act2};
       const int lo[3] = {lo0, lo1, lo2};
       const int a = (kk + 1)%3, b = (kk + 2)%3;
@@ -923,6 +1038,20 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
       // metric: average of the (up to) four cells sharing the edge (D1)
       PointMetric pm;
       EdgeMetric(adm, m, kk, idx, act, lo, pm);
+      if constexpr (kDC) {
+        bool dc = false;
+        for (int sa = -2; sa < 2; ++sa) {
+          for (int sb = -2; sb < 2; ++sb) {
+            if ((!act[a] && sa != -1) || (!act[b] && sb != -1)) continue;
+            int c[3];
+            c[kk] = idx[kk];
+            c[a] = act[a] ? idx[a] + sa : lo[a];
+            c[b] = act[b] ? idx[b] + sb : lo[b];
+            if (exm(m, c[2], c[1], c[0]) == 1) dc = true;
+          }
+        }
+        if (!dc) return;
+      }
       Real E4[2][2][3], B4[2][2][3], E40[2][2][3], B40[2][2][3];
       for (int sa = 0; sa < 2; ++sa) {
         for (int sb = 0; sb < 2; ++sb) {
@@ -935,13 +1064,13 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
           for (int n = 0; n < kNEMC; ++n) {
             const Real q = emc_(m, n, c[2], c[1], c[0]);
             Real v = q;
-            if (act[a]) {
+            if (act[a] && !kDC) {
               int cm[3] = {c[0], c[1], c[2]}, cp[3] = {c[0], c[1], c[2]};
               cm[a] -= 1; cp[a] += 1;
               v += wa*VanLeerSlope(q - emc_(m, n, cm[2], cm[1], cm[0]),
                                    emc_(m, n, cp[2], cp[1], cp[0]) - q);
             }
-            if (act[b]) {
+            if (act[b] && !kDC) {
               int cm[3] = {c[0], c[1], c[2]}, cp[3] = {c[0], c[1], c[2]};
               cm[b] -= 1; cp[b] += 1;
               v += wb*VanLeerSlope(q - emc_(m, n, cm[2], cm[1], cm[0]),
@@ -953,6 +1082,39 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
             } else {
               B4[sa][sb][n-3] = v;
               B40[sa][sb][n-3] = q;
+            }
+          }
+        }
+      }
+      // A2 one-sided edge: excised corner states are replaced by the mean of the active
+      // ones (excised cells hold frozen, possibly singular data)
+      bool xc[2][2] = {{false, false}, {false, false}};
+      if constexpr (kDC) {
+        int nact = 0;
+        Real Em[3] = {0.0, 0.0, 0.0}, Bm[3] = {0.0, 0.0, 0.0};
+        for (int sa = 0; sa < 2; ++sa) {
+          for (int sb = 0; sb < 2; ++sb) {
+            int c[3];
+            c[kk] = idx[kk];
+            c[a] = act[a] ? idx[a] - 1 + sa : lo[a];
+            c[b] = act[b] ? idx[b] - 1 + sb : lo[b];
+            xc[sa][sb] = (exm(m, c[2], c[1], c[0]) == 1);
+            if (!xc[sa][sb]) {
+              ++nact;
+              for (int n = 0; n < 3; ++n) {
+                Em[n] += E4[sa][sb][n];
+                Bm[n] += B4[sa][sb][n];
+              }
+            }
+          }
+        }
+        const Real w = (nact > 0) ? 1.0/static_cast<Real>(nact) : 0.0;
+        for (int sa = 0; sa < 2; ++sa) {
+          for (int sb = 0; sb < 2; ++sb) {
+            if (!xc[sa][sb]) continue;
+            for (int n = 0; n < 3; ++n) {
+              E4[sa][sb][n] = w*Em[n];
+              B4[sa][sb][n] = w*Bm[n];
             }
           }
         }
@@ -981,12 +1143,12 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
         int cll[3] = {cl[0], cl[1], cl[2]}, crr[3] = {cr[0], cr[1], cr[2]};
         cll[b] -= 1; crr[b] += 1;
         Real ul = FaceVal(bf, a, m, cl), ur = FaceVal(bf, a, m, cr);
-        Real sl = VanLeerSlope(ul - FaceVal(bf, a, m, cll), ur - ul);
-        Real sr = VanLeerSlope(ur - ul, FaceVal(bf, a, m, crr) - ur);
+        Real sl = kDC ? 0.0 : VanLeerSlope(ul - FaceVal(bf, a, m, cll), ur - ul);
+        Real sr = kDC ? 0.0 : VanLeerSlope(ur - ul, FaceVal(bf, a, m, crr) - ur);
         jb_a = (ur - 0.5*sr) - (ul + 0.5*sl);
         ul = FaceVal(ef, a, m, cl); ur = FaceVal(ef, a, m, cr);
-        sl = VanLeerSlope(ul - FaceVal(ef, a, m, cll), ur - ul);
-        sr = VanLeerSlope(ur - ul, FaceVal(ef, a, m, crr) - ur);
+        sl = kDC ? 0.0 : VanLeerSlope(ul - FaceVal(ef, a, m, cll), ur - ul);
+        sr = kDC ? 0.0 : VanLeerSlope(ur - ul, FaceVal(ef, a, m, crr) - ur);
         je_a = (ur - 0.5*sr) - (ul + 0.5*sl);
       }
       if (act[a]) {
@@ -995,13 +1157,18 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
         int cll[3] = {cl[0], cl[1], cl[2]}, crr[3] = {cr[0], cr[1], cr[2]};
         cll[a] -= 1; crr[a] += 1;
         Real ul = FaceVal(bf, b, m, cl), ur = FaceVal(bf, b, m, cr);
-        Real sl = VanLeerSlope(ul - FaceVal(bf, b, m, cll), ur - ul);
-        Real sr = VanLeerSlope(ur - ul, FaceVal(bf, b, m, crr) - ur);
+        Real sl = kDC ? 0.0 : VanLeerSlope(ul - FaceVal(bf, b, m, cll), ur - ul);
+        Real sr = kDC ? 0.0 : VanLeerSlope(ur - ul, FaceVal(bf, b, m, crr) - ur);
         jb_b = (ur - 0.5*sr) - (ul + 0.5*sl);
         ul = FaceVal(ef, b, m, cl); ur = FaceVal(ef, b, m, cr);
-        sl = VanLeerSlope(ul - FaceVal(ef, b, m, cll), ur - ul);
-        sr = VanLeerSlope(ur - ul, FaceVal(ef, b, m, crr) - ur);
+        sl = kDC ? 0.0 : VanLeerSlope(ul - FaceVal(ef, b, m, cll), ur - ul);
+        sr = kDC ? 0.0 : VanLeerSlope(ur - ul, FaceVal(ef, b, m, crr) - ur);
         je_b = (ur - 0.5*sr) - (ul + 0.5*sl);
+      }
+      if constexpr (kDC) {
+        // a-faces across b: corners (0,sb),(1,sb); b-faces: corners (sa,0),(sa,1)
+        if ((xc[0][0] && xc[1][0]) || (xc[0][1] && xc[1][1])) { jb_a = 0.0; je_a = 0.0; }
+        if ((xc[0][0] && xc[0][1]) || (xc[1][0] && xc[1][1])) { jb_b = 0.0; je_b = 0.0; }
       }
       Real aap, aam, abp, abm;
       LightSpeeds(pm.alpha, pm.beta[a], InverseDiag(gu, a), aap, aam);
@@ -1033,9 +1200,165 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
         efld.x3e(m, k, j, i) = ev;
         hf.x3e(m, k, j, i) = hv;
       }
+    };
+    par_for("resist_edge", DevExeSpace(), 0, nmb1, kl, ku, jl, ju, il, iu,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      edge(std::false_type(), m, k, j, i);
     });
+    if (xon) {
+      par_for("resist_edge_dc", DevExeSpace(), 0, nmb1, kl, ku, jl, ju, il, iu,
+      KOKKOS_LAMBDA(int m, int k, int j, int i) {
+        edge(std::true_type(), m, k, j, i);
+      });
+    }
   }
   return TaskStatus::complete;
+}
+
+//----------------------------------------------------------------------------------------
+//! A2: save (restore = false) or restore the active E~ faces whose two cells are both
+//! excised. Separate kernels, so the CTE kernels are unchanged.
+
+void ResistiveDynGR::ExcFreeze(bool restore) {
+  if (restore) {
+    ExcCopy(esav, e0);
+  } else {
+    ExcCopy(e0, esav);
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! A2: copy the active-range faces whose two cells are both excised from src to dst.
+
+void ResistiveDynGR::ExcCopy(const DvceFaceFld4D<Real> &src,
+                             const DvceFaceFld4D<Real> &dst) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const bool multi_d = pmy_pack->pmesh->multi_d;
+  const bool three_d = pmy_pack->pmesh->three_d;
+  auto exm = exc;
+  const int ju = multi_d ? je + 1 : je, ku = three_d ? ke + 1 : ke;
+  const int ni[3] = {ie + 1, ie, ie}, nj[3] = {je, ju, je}, nk[3] = {ke, ke, ku};
+  for (int d = 0; d < 3; ++d) {
+    if (d == 1 && !multi_d) continue;
+    if (d == 2 && !three_d) continue;
+    auto s = (d == 0) ? src.x1f : ((d == 1) ? src.x2f : src.x3f);
+    auto t = (d == 0) ? dst.x1f : ((d == 1) ? dst.x2f : dst.x3f);
+    par_for("resist_exccopy", DevExeSpace(), 0, nmb1, ks, nk[d], js, nj[d], is, ni[d],
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      const int im = (d == 0) ? i - 1 : i, jm = (d == 1) ? j - 1 : j;
+      const int km = (d == 2) ? k - 1 : k;
+      if (exm(m, k, j, i) != 1 || exm(m, km, jm, im) != 1) return;
+      t(m, k, j, i) = s(m, k, j, i);
+    });
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! A2: restore B on faces between two excised cells after MHD::CT (task MHD_RExcB).
+
+TaskStatus ResistiveDynGR::ExcFreezeB(Driver *pdriver, int stage) {
+  if (excise) ExcCopy(bsav, pmy_pack->pmhd->b0);
+  return TaskStatus::complete;
+}
+
+//----------------------------------------------------------------------------------------
+//! Charge balance (see the header). Rank-local sums.
+
+void ResistiveDynGR::SurfaceSums(const DvceFaceFld4D<Real> &f, Real s[2]) const {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nmb = pmy_pack->nmb_thispack;
+  const bool multi_d = pmy_pack->pmesh->multi_d;
+  const bool three_d = pmy_pack->pmesh->three_d;
+  auto exm = exc;
+  auto &size = pmy_pack->pmb->mb_size;
+  auto &bcs = pmy_pack->pmb->mb_bcs;
+  s[0] = s[1] = 0.0;
+  for (int d = 0; d < 3; ++d) {
+    if (d == 1 && !multi_d) continue;
+    if (d == 2 && !three_d) continue;
+    auto fv = (d == 0) ? f.x1f : ((d == 1) ? f.x2f : f.x3f);
+    const int iu = (d == 0) ? ie + 1 : ie, ju = (d == 1) ? je + 1 : je;
+    const int ku = (d == 2) ? ke + 1 : ke;
+    const int lo = (d == 0) ? is : ((d == 1) ? js : ks);
+    const int hi = (d == 0) ? ie + 1 : ((d == 1) ? je + 1 : ke + 1);
+    Real s0 = 0.0, s1 = 0.0;
+    Kokkos::parallel_reduce("resist_qsurf",
+        Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, ks, js, is},
+                                               {nmb, ku + 1, ju + 1, iu + 1}),
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &a0,
+                  Real &a1) {
+      const int n = (d == 0) ? i : ((d == 1) ? j : k);
+      const int im = (d == 0) ? i - 1 : i, jm = (d == 1) ? j - 1 : j;
+      const int km = (d == 2) ? k - 1 : k;
+      const Real dA = (d == 0) ? size.d_view(m).dx2*size.d_view(m).dx3
+                    : ((d == 1) ? size.d_view(m).dx1*size.d_view(m).dx3
+                                : size.d_view(m).dx1*size.d_view(m).dx2);
+      const Real v = fv(m, k, j, i)*dA;
+      const BoundaryFlag bl = bcs.d_view(m, 2*d), bh = bcs.d_view(m, 2*d + 1);
+      if (n == lo && bl != BoundaryFlag::block && bl != BoundaryFlag::periodic) a0 -= v;
+      if (n == hi && bh != BoundaryFlag::block && bh != BoundaryFlag::periodic) a0 += v;
+      const bool xl = exm(m, km, jm, im) == 1, xr = exm(m, k, j, i) == 1;
+      if (xr && !xl && n > lo) a1 += v;   // active cell on the low side
+      if (xl && !xr && n < hi) a1 -= v;   // active cell on the high side
+    }, Kokkos::Sum<Real>(s0), Kokkos::Sum<Real>(s1));
+    s[0] += s0;
+    s[1] += s1;
+  }
+}
+
+void ResistiveDynGR::QaccFaceSolve(bool after) {
+  Real s[2];
+  SurfaceSums(e0, s);
+  if (!after) {
+    qsurf_pre[0] = s[0];
+    qsurf_pre[1] = s[1];
+    return;
+  }
+  for (int a = 0; a < 2; ++a) qacc[a] -= s[a] - qsurf_pre[a];
+}
+
+void ResistiveDynGR::ActiveCharge(Real *q, Real *qabs, Real *qmax) const {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nmb = pmy_pack->nmb_thispack;
+  const bool multi_d = pmy_pack->pmesh->multi_d;
+  const bool three_d = pmy_pack->pmesh->three_d;
+  const bool xon = excise;
+  auto exm = exc;
+  auto &size = pmy_pack->pmb->mb_size;
+  auto e1_ = e0.x1f, e2_ = e0.x2f, e3_ = e0.x3f;
+  Real qs = 0.0, qa = 0.0, qm = 0.0;
+  Kokkos::parallel_reduce("resist_qact",
+      Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, ks, js, is},
+                                             {nmb, ke + 1, je + 1, ie + 1}),
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &a, Real &aa,
+                Real &b) {
+    if (xon && exm(m, k, j, i) == 1) return;
+    const Real dx1 = size.d_view(m).dx1, dx2 = size.d_view(m).dx2;
+    const Real dx3 = size.d_view(m).dx3;
+    Real dq = (e1_(m, k, j, i+1) - e1_(m, k, j, i))/dx1;
+    if (multi_d) dq += (e2_(m, k, j+1, i) - e2_(m, k, j, i))/dx2;
+    if (three_d) dq += (e3_(m, k+1, j, i) - e3_(m, k, j, i))/dx3;
+    a += dq*dx1*dx2*dx3;
+    aa += fabs(dq)*dx1*dx2*dx3;
+    b = fmax(b, fabs(dq));
+  }, Kokkos::Sum<Real>(qs), Kokkos::Sum<Real>(qa), Kokkos::Max<Real>(qm));
+#if MPI_PARALLEL_ENABLED
+  Real sm[2] = {qs, qa};
+  MPI_Allreduce(MPI_IN_PLACE, sm, 2, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  qs = sm[0];
+  qa = sm[1];
+  MPI_Allreduce(MPI_IN_PLACE, &qm, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  *q = qs;
+  *qabs = qa;
+  *qmax = qm;
 }
 
 //----------------------------------------------------------------------------------------
@@ -1067,6 +1390,8 @@ TaskStatus ResistiveDynGR::CTE(Driver *pdriver, int stage) {
   const bool capture = frz && !esrc_set;
   if (capture) FreezeBackground(gam0, gam1, beta_dt, 0);
 
+  // A2: E~ is frozen on faces between two excised cells (saved here, restored below)
+  if (excise) ExcFreeze(false);
   auto ex1 = e0.x1f, ex1o = e1.x1f, q1 = qflx.x1f;
   par_for("CTE-e1", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie+1,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
@@ -1101,6 +1426,12 @@ TaskStatus ResistiveDynGR::CTE(Driver *pdriver, int stage) {
     }
     ex3(m,k,j,i) = v - beta_dt*q3(m,k,j,i);
   });
+  if (excise) {
+    ExcFreeze(true);
+    Real sq[2];
+    SurfaceSums(qflx, sq);
+    for (int a = 0; a < 2; ++a) qacc[a] = gam0*qacc[a] + gam1*qacc_n[a] + beta_dt*sq[a];
+  }
   if (frz) {
     if (capture) {
       FreezeBackground(gam0, gam1, beta_dt, 1);
@@ -1304,9 +1635,11 @@ void ResistiveDynGR::MaybeWriteRLog(const Real t_end, const int cycle) {
                  kLogBins - 1);
   }
   rlog_header = true;
-  const char *label[kNLogSets] = {"eps_d4", "eps_d4_flagged", "fa_deficit", "doff"};
-  const int nsets = params.Offset() ? kNLogSets : kLogDoff;
-  for (int s = 0; s < nsets; ++s) {
+  const char *label[kNLogSets] = {"eps_d4", "eps_d4_flagged", "fa_deficit", "doff",
+                                  "exc_layer"};
+  for (int s = 0; s < kNLogSets; ++s) {
+    if (s == kLogDoff && !params.Offset()) continue;
+    if (s == kLogExcLayer && !excise) continue;
     for (int b = 0; b < kHistBins; ++b) {
       std::fprintf(fp, "%s %.10e %d %d %.6e", label[s], t_end, cycle, b, mx[s][b]);
       for (int c = 0; c < kLogBins; ++c) std::fprintf(fp, " %" PRId64, h[s][b][c]);
@@ -1362,14 +1695,20 @@ std::size_t ResistiveDynGR::CheckRestartHeader(const char *hdr) {
           "written by a binary older than the R1 tag (07 v2.6) or without "
           "<mhd> resistive = true; it cannot be read by this binary.");
   }
-  if ((ver != 2 && ver != kRestartVersion) || size != RestartStateSize(ver)) {
+  if ((ver < 2 || ver > kRestartVersion) || size != RestartStateSize(ver)) {
     Fatal(__LINE__, "resistive restart block format mismatch: file version " +
           std::to_string(ver) + " (" + std::to_string(size) + " bytes), this binary "
-          "reads version 2 (" + std::to_string(RestartStateSize(2)) + " bytes) or " +
+          "reads version 2 (" + std::to_string(RestartStateSize(2)) + " bytes) or 3.." +
           std::to_string(kRestartVersion) + " (" +
           std::to_string(RestartStateSize()) + " bytes).");
   }
   return size;
+}
+
+uint32_t ResistiveDynGR::RestartFileVersion(const char *hdr) {
+  uint32_t ver;
+  std::memcpy(&ver, hdr + 8, sizeof(uint32_t));
+  return ver;
 }
 
 void ResistiveDynGR::PackRestartState(char *buf) const {
@@ -1418,6 +1757,25 @@ void ResistiveDynGR::UnpackRestartState(const char *buf, const std::size_t size)
   rfail_header = true;
   dup_header = true;
   restarted = true;
+}
+
+void ResistiveDynGR::RestoreRestartPrims() {
+  if (!rst_prims) return;
+  auto *pmhd = pmy_pack->pmhd;
+  const int nmb = pmy_pack->nmb_thispack;
+  const int nw = pmhd->nmhd + pmhd->nscalars;
+  const auto all = Kokkos::ALL;
+  const auto mb = std::make_pair(0, nmb);
+  Kokkos::deep_copy(Kokkos::subview(pmhd->u0, mb, all, all, all, all), rst_u0);
+  Kokkos::deep_copy(Kokkos::subview(pmhd->w0, mb, all, all, all, all),
+                    Kokkos::subview(rst_wt, all, std::make_pair(0, nw), all, all, all));
+  Kokkos::deep_copy(Kokkos::subview(pmy_pack->pdyngr->temperature, mb, all, all, all,
+                                    all),
+                    Kokkos::subview(rst_wt, all, std::make_pair(nw, nw + 1), all, all,
+                                    all));
+  rst_u0 = DvceArray5D<Real>();
+  rst_wt = DvceArray5D<Real>();
+  rst_prims = false;
 }
 
 }  // namespace resistive

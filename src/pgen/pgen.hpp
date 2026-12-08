@@ -82,6 +82,7 @@ class ProblemGenerator {
   void GaussLegendre(ParameterInput *pin, const bool restart);
   void ResistiveUnitTests(ParameterInput *pin, const bool restart);
   void ResistiveTests(ParameterInput *pin, const bool restart);
+  void ResistiveGRTests(ParameterInput *pin, const bool restart);
 
   // Generic error output function (using difference u0-u1)
   void OutputErrors(ParameterInput *pin, Mesh *pm);

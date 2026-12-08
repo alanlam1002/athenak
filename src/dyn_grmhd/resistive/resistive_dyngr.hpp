@@ -26,9 +26,10 @@
 //! the fine faces (fine->coarse message, CC flux-correction machinery on an alias of
 //! E~), so the face flux of E~ is single valued and charge is conserved to roundoff.
 //!
-//! Step 1a scope: static, spatially constant metric (no coordinate source terms), static
-//! refinement only (no AMR), imex2/imex3. Unsupported configurations stop with a fatal
-//! error.
+//! Scope (Step 3, 07 v2.19 §4.1): static ADM metric (coordinate source terms of the
+//! total fluid + EM stress when it is not uniform), excision inside the horizon (A2),
+//! static refinement only (no AMR), imex2/imex3. Unsupported configurations stop with a
+//! fatal error.
 
 #include <cstddef>
 #include <cstdint>
@@ -120,6 +121,13 @@ class ResistiveDynGR {
   Real resplit_de = 0.0;
   // resistive_freeze_background only: -(initial discrete dE~/dt), added in CTE
   DvceFaceFld4D<Real> esrc;
+  // A2: E~ on faces between two excised cells, saved before CTE and restored after it
+  DvceFaceFld4D<Real> esav;
+  void ExcFreeze(bool restore);
+  // A2: B on faces between two excised cells, saved once at init (after the mask) and
+  // restored after every MHD::CT (task MHD_RExcB), so the excised interior is frozen
+  DvceFaceFld4D<Real> bsav;
+  void ExcCopy(const DvceFaceFld4D<Real> &src, const DvceFaceFld4D<Real> &dst);
   bool esrc_set = false;
   // test-only probe: first probe_cycles cycles (0 = off); arrays allocated only if on
   int probe_cycles = 0;
@@ -147,6 +155,7 @@ class ResistiveDynGR {
   TaskStatus SendH(Driver *d, int stage);
   TaskStatus RecvH(Driver *d, int stage);
   TaskStatus CTE(Driver *d, int stage);
+  TaskStatus ExcFreezeB(Driver *d, int stage);
   TaskStatus SendE(Driver *d, int stage);
   TaskStatus RecvE(Driver *d, int stage);
   TaskStatus SendEI(Driver *d, int stage);
@@ -189,10 +198,42 @@ class ResistiveDynGR {
   enum DupMode {kDupInit = 0, kDupRestart = 1, kDupDiag = 2};
   bool SyncDuplicated(DupMode mode, int64_t cnt[2] = nullptr, Real mx[2] = nullptr);
   bool restarted = false;  // set by UnpackRestartState
+  // c2p state at the restart dump (u0, w0 + temperature, with ghosts): the dyngr c2p
+  // rewrites u0 in floored/ceiling cells and is not idempotent, so the initial c2p after
+  // a restart read is overwritten with these (bitwise continuation); then released
+  DvceArray5D<Real> rst_u0, rst_wt;
+  bool rst_prims = false;
+  void RestoreRestartPrims();
   // Adds sum_s a_twid[istage-2][s] dt R_s to E~ (all faces), as in IonNeutral.
   void AddImexSources(Driver *d, int istage);
-  // Checks that the ADM metric is spatially uniform and static (Step 1a/2 scope).
-  void CheckConstantMetric() const;
+  // Requires a static ADM metric; sets uniform_metric (true: no coordinate source
+  // terms, the Step 1a/2 path unchanged). Called once at initialisation.
+  void CheckConstantMetric();
+  void BuildExcisionMask();
+  bool uniform_metric = true;
+  // Step 3 A2 (07 v2.19 §4.1, D6): cells whose centre has r_KS <= rexc are excised
+  // (<coord> excise with a non-Minkowski metric; <mhd> resistive_rexcise, default the
+  // <coord> excision radius). exc: 1 = excised, all cells incl. ghosts (static).
+  bool excise = false;
+  Real rexc = 0.0;
+  DvceArray4D<int> exc = DvceArray4D<int>("resist_exc", 1, 1, 1, 1);
+  // Step 3 A4: opt-in Dirichlet boundary. With <mesh> *_bc = user the pgen's user BC
+  // sets the fluid and B~ ghosts and registers this hook for the E~ ghost faces (called
+  // at the end of every E~ physical-BC application; must not touch the boundary faces).
+  void (*user_bc_e)(MeshBlockPack *pmbp) = nullptr;
+  // Step 3 GR2a(iii) charge balance (excising runs only; rank-local, not restarted).
+  // S_0 / S_1 = sum of outward E~ dA over the outer mesh boundary / the excision surface
+  // (faces between an active cell of this block and an excised cell). qacc follows the
+  // E~ updates of those faces: CTE adds beta dt S(qflx) with the RK weights, the face
+  // solves subtract their change of S, so Q_active(E~) + qacc_0 + qacc_1 is conserved
+  // (curl h* cancels over each closed surface).
+  Real qacc[2] = {0.0, 0.0}, qacc_n[2] = {0.0, 0.0};
+  Real qsurf_pre[2] = {0.0, 0.0};
+  void SurfaceSums(const DvceFaceFld4D<Real> &f, Real s[2]) const;
+  void QaccFaceSolve(bool after);
+  // Over non-excised interior cells: Q_active = sum dV div E~, sum dV |div E~| and
+  // max |div E~| (MPI-reduced).
+  void ActiveCharge(Real *q, Real *qabs, Real *qmax) const;
   // resistive_freeze_background (test only), called from CTE
   void FreezeBackground(Real gam0, Real gam1, Real beta_dt, int mode);
   // esrc sidecar <basename>.esrc.r<rank> (written at capture, read on restart)
@@ -212,8 +253,11 @@ class ResistiveDynGR {
   static constexpr char kRestartMagic[9] = "ATKRESIS";
   // 2: rhist columns of 07 v2.8; 3: + uint32 dE_c flag and pad (07 v2.10 §3.2.5(e)),
   // the dE_c cell data follow e0 in the MeshBlock data. Version 2 is still read (no
-  // dE_c), except under resistive_d4 = offset|offset_emc.
-  static constexpr uint32_t kRestartVersion = 3;
+  // dE_c), except under resistive_d4 = offset|offset_emc. 4: same payload; the
+  // MeshBlock data end with w0 (+ scalars) and temperature (bitwise restart; versions
+  // 2 and 3 are still read, without the c2p-state restore).
+  static constexpr uint32_t kRestartVersion = 4;
+  static uint32_t RestartFileVersion(const char *hdr);
   static constexpr std::size_t RestartHeaderSize() { return 8 + 2*sizeof(uint32_t); }
   static constexpr std::size_t RestartStateSize(uint32_t ver = kRestartVersion) {
     return 2*sizeof(Real) + sizeof(int64_t)*(kNewtonNCounters +

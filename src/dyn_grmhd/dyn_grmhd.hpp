@@ -159,6 +159,7 @@ class DynGRMHDPS : public DynGRMHD {
   // Resistive GRMHD (07_scoping_v2 §3.3), defined in resistive/resistive_dyngr_tasks.cpp
   void QueueResistiveTasks();
   TaskStatus ResistiveFluxes(Driver *d, int stage);
+  TaskStatus ResistiveCoordTerms(Driver *d, int stage);
   TaskStatus ResistivePre1(Driver *d, int stage);
   TaskStatus ResistivePre2(Driver *d, int stage);
   TaskStatus ResistiveC2PPre(Driver *d, int stage);

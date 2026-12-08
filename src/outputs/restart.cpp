@@ -334,6 +334,7 @@ void RestartOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
     if (presist->params.Offset()) {
       data_size += nout1*nout2*nout3*3*sizeof(Real);    // resistive doff
     }
+    data_size += nout1*nout2*nout3*(nmhd + 1)*sizeof(Real);  // resistive w0, T
   }
   if (prad != nullptr) {
     data_size += nout1*nout2*nout3*nrad*sizeof(Real);   // radiation i0
@@ -575,6 +576,39 @@ void RestartOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
         myoffset += data_size;
       }
       offset_myrank += nout1*nout2*nout3*3*sizeof(Real);    // resistive doff
+      myoffset = offset_myrank;
+    }
+    {
+      // c2p state w0 (+ scalars) and temperature, with ghosts (bitwise restart)
+      const int nw = nmhd;
+      DvceArray5D<Real> wd("rst-wt-d", nmb, nw + 1, nout3, nout2, nout1);
+      const auto all = Kokkos::ALL;
+      const auto mbr = std::make_pair(0, nmb);
+      Kokkos::deep_copy(Kokkos::subview(wd, all, std::make_pair(0, nw), all, all, all),
+                        Kokkos::subview(pmhd->w0, mbr, all, all, all, all));
+      Kokkos::deep_copy(Kokkos::subview(wd, all, std::make_pair(nw, nw + 1), all, all,
+                                        all),
+                        Kokkos::subview(pm->pmb_pack->pdyngr->temperature, mbr, all, all,
+                                        all, all));
+      auto wout = Kokkos::create_mirror_view_and_copy(HostMemSpace(), wd);
+      for (int m=0; m<noutmbs_max; ++m) {
+        if (m >= pm->nmb_thisrank) continue;
+        auto mbptr = Kokkos::subview(wout, m, all, all, all, all);
+        size_t mbcnt = mbptr.size();
+        size_t nw2 = (m < noutmbs_min) ?
+            resfile.Write_any_type_at_all(mbptr.data(), mbcnt, myoffset, "Real",
+                                          single_file_per_rank) :
+            resfile.Write_any_type_at(mbptr.data(), mbcnt, myoffset, "Real",
+                                      single_file_per_rank);
+        if (nw2 != mbcnt) {
+          std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                    << std::endl << "resistive w0/temperature not written correctly to "
+                    << "rst file, restart file is broken." << std::endl;
+          exit(EXIT_FAILURE);
+        }
+        myoffset += data_size;
+      }
+      offset_myrank += nout1*nout2*nout3*(nw + 1)*sizeof(Real);  // resistive w0, T
       myoffset = offset_myrank;
     }
   }

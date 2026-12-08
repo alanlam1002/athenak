@@ -163,6 +163,7 @@ add_executable(
         pgen/unit_tests/gauss_legendre.cpp
         pgen/unit_tests/resistive_unit_tests.cpp
         pgen/tests/resistive_tests.cpp
+        pgen/tests/resistive_gr_tests.cpp
 
         radiation/radiation.cpp
         radiation/radiation_fluxes.cpp

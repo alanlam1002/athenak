@@ -21,6 +21,7 @@
 #include "driver/driver.hpp"
 #include "coordinates/adm.hpp"
 #include "coordinates/cell_locations.hpp"
+#include "coordinates/coordinates.hpp"
 #include "mhd/mhd.hpp"
 #include "tasklist/numerical_relativity.hpp"
 #include "dyn_grmhd/dyn_grmhd.hpp"
@@ -31,6 +32,7 @@
 #include "dyn_grmhd/resistive/resistive_implicit.hpp"
 #include "dyn_grmhd/resistive/resistive_riemann.hpp"
 #include "dyn_grmhd/resistive/resistive_probe.hpp"
+#include "utils/finite_diff.hpp"
 
 #include "eos/primitive_solver_hyd.hpp"
 #include "eos/primitive-solver/idealgas.hpp"
@@ -125,6 +127,95 @@ Real FaceAvg(const DvceFaceFld4D<Real> &f, const int d, const int m, const int k
   return 0.5*(f.x3f(m, k, j, i) + f.x3f(m, k+1, j, i));
 }
 
+
+// Step 3 R0 (07 §3.3 component table): coordinate source terms of the total (fluid +
+// EM) stress on a static, non-uniform ADM metric, as AddCoordTermsEOS does for the ideal
+// path, with the EM stress of the cell fields (emc, the fluxes' EM state). Densitised;
+// active, non-excised cells only.
+template <int NG, class PSolver>
+void CoordSourceTotal(const PSolver &ps, MeshBlockPack *pp, const Real dt,
+                      const DvceArray5D<Real> &emc_, const DvceArray4D<int> &exc,
+                      const bool excise) {
+  auto &indcs = pp->pmesh->mb_indcs;
+  auto &size = pp->pmb->mb_size;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nmb1 = pp->nmb_thispack - 1;
+  const int nmhd = pp->pmhd->nmhd, nscal = pp->pmhd->nscalars;
+  const Real mb = ps.GetEOS().GetBaryonMass();
+  auto adm = pp->padm->adm;
+  auto w0_ = pp->pmhd->w0;
+  auto u0_ = pp->pmhd->u0;
+  const int ndim = pp->pmesh->one_d ? 1 : (pp->pmesh->two_d ? 2 : 3);
+  const int imap[3][3] = {{S11, S12, S13}, {S12, S22, S23}, {S13, S23, S33}};
+  par_for("resist_coord_src", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i) {
+    if (excise && exc(m, k, j, i) == 1) return;
+    resistive::PointMetric pm;
+    resistive::LoadMetric(adm, m, k, j, i, pm);
+    const Real sg = resistive::SqrtDet(pm.g);
+    Real gu[NSPMETRIC];
+    resistive::MetricInverse(pm.g, gu);
+    const Real idx[] = {1.0/size.d_view(m).dx1, 1.0/size.d_view(m).dx2,
+                        1.0/size.d_view(m).dx3};
+    Real da[3] = {0.0, 0.0, 0.0};
+    Real dbeta[3][3] = {};
+    Real dg[3][3][3] = {};
+    for (int c = 0; c < ndim; ++c) {
+      da[c] = Dx<NG>(c, idx, adm.alpha, m, k, j, i);
+      for (int a = 0; a < 3; ++a) {
+        dbeta[c][a] = Dx<NG>(c, idx, adm.beta_u, m, a, k, j, i);
+        for (int b = 0; b < 3; ++b) {
+          dg[c][a][b] = Dx<NG>(c, idx, adm.g_dd, m, a, b, k, j, i);
+        }
+      }
+    }
+    Real prim[NPRIM] = {0.0};
+    prim[PRH] = w0_(m, IDN, k, j, i)/mb;
+    for (int a = 0; a < 3; ++a) prim[PVX + a] = w0_(m, IVX + a, k, j, i);
+    prim[PPR] = w0_(m, IPR, k, j, i);
+    for (int n = 0; n < nscal; ++n) prim[PYF + n] = w0_(m, nmhd + n, k, j, i);
+    prim[PTM] = ps.GetEOS().GetTemperatureFromP(prim[PRH], prim[PPR], &prim[PYF]);
+    const Real H = w0_(m, IDN, k, j, i)*ps.GetEOS().GetEnthalpy(prim[PRH], prim[PTM],
+                                                                &prim[PYF]);
+    const Real u[3] = {prim[PVX], prim[PVY], prim[PVZ]};
+    const Real W = sqrt(1.0 + resistive::Dot(pm.g, u, u));
+    Real E[3], B[3], Ed[3], ud[3];
+    for (int a = 0; a < 3; ++a) {
+      E[a] = emc_(m, resistive::kEX + a, k, j, i);
+      B[a] = emc_(m, resistive::kBX + a, k, j, i);
+    }
+    resistive::Lower(pm.g, u, ud);
+    resistive::Lower(pm.g, E, Ed);
+    Real s_em[3], e_em;
+    resistive::EMParts(pm.g, sg, E, B, s_em, e_em);
+    const Real etot = H*W*W - prim[PPR] + e_em;
+    Real sd[3], suu[3][3];
+    for (int a = 0; a < 3; ++a) {
+      sd[a] = H*W*ud[a] + s_em[a];
+      for (int b = 0; b < 3; ++b) {
+        suu[a][b] = H*u[a]*u[b] + (prim[PPR] + e_em)*gu[imap[a][b]]
+                  - E[a]*E[b] - B[a]*B[b];
+      }
+    }
+    Real sen = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        sen += pm.alpha*adm.vK_dd(m, a, b, k, j, i)*suu[a][b]
+             - gu[imap[a][b]]*sd[a]*da[b];
+      }
+    }
+    u0_(m, IEN, k, j, i) += dt*sg*sen;
+    for (int a = 0; a < 3; ++a) {
+      Real sm = 0.0;
+      for (int b = 0; b < 3; ++b) {
+        for (int c = 0; c < 3; ++c) sm += 0.5*pm.alpha*suu[b][c]*dg[a][b][c];
+        sm += sd[b]*dbeta[a][b];
+      }
+      u0_(m, IM1 + a, k, j, i) += dt*sg*(sm - etot*da[a]);
+    }
+  });
+}
 }  // namespace
 
 //----------------------------------------------------------------------------------------
@@ -224,10 +315,14 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks() {
                  {MHD_RRecvH, MHD_RecvFlux});
 
   // boundary exchange of U, B, E~
-  pnr->QueueTask(&MHD::RestrictU, pmhd, MHD_RestU, "MHD_RestU", Task_Run, {MHD_ExplRK});
+  pnr->QueueTask(&Self::ResistiveCoordTerms, this, MHD_RSrc, "MHD_RSrc", Task_Run,
+                 {MHD_ExplRK});
+  pnr->QueueTask(&MHD::RestrictU, pmhd, MHD_RestU, "MHD_RestU", Task_Run, {MHD_RSrc});
   pnr->QueueTask(&MHD::SendU, pmhd, MHD_SendU, "MHD_SendU", Task_Run, {MHD_RestU});
   pnr->QueueTask(&MHD::RecvU, pmhd, MHD_RecvU, "MHD_RecvU", Task_Run, {MHD_SendU});
-  pnr->QueueTask(&MHD::RestrictB, pmhd, MHD_RestB, "MHD_RestB", Task_Run, {MHD_CT});
+  pnr->QueueTask(&ResistiveDynGR::ExcFreezeB, pr, MHD_RExcB, "MHD_RExcB", Task_Run,
+                 {MHD_CT});
+  pnr->QueueTask(&MHD::RestrictB, pmhd, MHD_RestB, "MHD_RestB", Task_Run, {MHD_RExcB});
   pnr->QueueTask(&MHD::SendB, pmhd, MHD_SendB, "MHD_SendB", Task_Run, {MHD_RestB});
   pnr->QueueTask(&MHD::RecvB, pmhd, MHD_RecvB, "MHD_RecvB", Task_Run, {MHD_SendB});
   pnr->QueueTask(&ResistiveDynGR::SyncSendE, pr, MHD_RSyncSE, "MHD_RSyncSE",
@@ -368,6 +463,7 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
     if (presist->params.Offset()) presist->ExchangeDoffBlocking();
   }
   ResistiveC2P(stage > 0, (stage > 0) ? stage : -1);
+  if (stage == 0) presist->RestoreRestartPrims();
   if (presist->Probing()) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, stage, "C");
     f.Add("u0", pmy_pack->pmhd->u0);
@@ -380,6 +476,29 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
   if (stage == d->nexp_stages) {
     presist->MaybeWriteHist(pmy_pack->pmesh->time + pmy_pack->pmesh->dt,
                             pmy_pack->pmesh->ncycle + 1);
+  }
+  return TaskStatus::complete;
+}
+
+//----------------------------------------------------------------------------------------
+//! Step 3 R0: coordinate source terms after the explicit update (cf. MHD::MHDSrcTerms);
+//! no-op on a uniform metric (Step 1/2 runs unchanged).
+
+template<class EOSPolicy, class ErrorPolicy>
+TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveCoordTerms(Driver *d,
+                                                                   int stage) {
+  if (presist->uniform_metric) return TaskStatus::complete;
+  const Real bdt = (d->beta[stage-1])*(pmy_pack->pmesh->dt);
+  const int ng = pmy_pack->pmesh->mb_indcs.ng;
+  if (ng == 2) {
+    CoordSourceTotal<2>(eos.ps, pmy_pack, bdt, presist->emc, presist->exc,
+                           presist->excise);
+  } else if (ng == 3) {
+    CoordSourceTotal<3>(eos.ps, pmy_pack, bdt, presist->emc, presist->exc,
+                           presist->excise);
+  } else {
+    CoordSourceTotal<4>(eos.ps, pmy_pack, bdt, presist->emc, presist->exc,
+                           presist->excise);
   }
   return TaskStatus::complete;
 }
@@ -414,6 +533,8 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
   auto &mbsize = pmy_pack->pmb->mb_size;
   const bool rusanov = (presist->params.charge_flux == resistive::ChargeFlux::rusanov);
   const bool mhllc = (presist->params.rsolver == resistive::RSolver::mhllc);
+  const bool excise = presist->excise;
+  auto exc = presist->exc;
   if (presist->Probing()) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, stage, "F");
     f.Add("u0", u0_);
@@ -446,7 +567,11 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
       Real gu[NSPMETRIC];
       resistive::MetricInverse(pm.g, gu);
 
-      // PLM (van Leer) to the face
+      // PLM (van Leer) to the face; A2: unsloped if the stencil touches an excised cell
+      const bool xd = (excise && (exc(m, cLL[2], cLL[1], cLL[0]) == 1 ||
+                                   exc(m, cL[2], cL[1], cL[0]) == 1 ||
+                                   exc(m, cR[2], cR[1], cR[0]) == 1 ||
+                                   exc(m, cRR[2], cRR[1], cRR[0]) == 1));
       Real wl[kNW], wr[kNW], eml[6], emr[6];
       const int nw = 5 + nscal;
       for (int n = 0; n < nw; ++n) {
@@ -455,16 +580,16 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
         const Real ql = w0_(m, iv, cL[2], cL[1], cL[0]);
         const Real qr = w0_(m, iv, cR[2], cR[1], cR[0]);
         const Real qrr = w0_(m, iv, cRR[2], cRR[1], cRR[0]);
-        wl[n] = ql + 0.5*resistive::VanLeerSlope(ql - qll, qr - ql);
-        wr[n] = qr - 0.5*resistive::VanLeerSlope(qr - ql, qrr - qr);
+        wl[n] = xd ? ql : ql + 0.5*resistive::VanLeerSlope(ql - qll, qr - ql);
+        wr[n] = xd ? qr : qr - 0.5*resistive::VanLeerSlope(qr - ql, qrr - qr);
       }
       for (int n = 0; n < 6; ++n) {
         const Real qll = emc_(m, n, cLL[2], cLL[1], cLL[0]);
         const Real ql = emc_(m, n, cL[2], cL[1], cL[0]);
         const Real qr = emc_(m, n, cR[2], cR[1], cR[0]);
         const Real qrr = emc_(m, n, cRR[2], cRR[1], cRR[0]);
-        eml[n] = ql + 0.5*resistive::VanLeerSlope(ql - qll, qr - ql);
-        emr[n] = qr - 0.5*resistive::VanLeerSlope(qr - ql, qrr - qr);
+        eml[n] = xd ? ql : ql + 0.5*resistive::VanLeerSlope(ql - qll, qr - ql);
+        emr[n] = xd ? qr : qr - 0.5*resistive::VanLeerSlope(qr - ql, qrr - qr);
       }
       // face-normal E and B are the staggered face values
       Real en, bn;
@@ -506,10 +631,16 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
       const Real idx1 = 1.0/mbsize.d_view(m).dx1;
       const Real idx2 = 1.0/mbsize.d_view(m).dx2;
       const Real idx3 = 1.0/mbsize.d_view(m).dx3;
-      const Real qL = CellCharge(ef, m, cL[2], cL[1], cL[0], idx1, idx2, idx3,
-                                 multi_d, three_d);
-      const Real qR = CellCharge(ef, m, cR[2], cR[1], cR[0], idx1, idx2, idx3,
-                                 multi_d, three_d);
+      // A2: excised q~ is built from frozen faces and is never advected out; the
+      // excised side of a face carries zero charge
+      Real qL = CellCharge(ef, m, cL[2], cL[1], cL[0], idx1, idx2, idx3,
+                           multi_d, three_d);
+      Real qR = CellCharge(ef, m, cR[2], cR[1], cR[0], idx1, idx2, idx3,
+                           multi_d, three_d);
+      if (xd) {
+        if (exc(m, cL[2], cL[1], cL[0]) == 1) qL = 0.0;
+        if (exc(m, cR[2], cR[1], cR[0]) == 1) qR = 0.0;
+      }
       Real qflux;
       if (rusanov) {
         Real ul[3], ur[3];
@@ -593,7 +724,9 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
     f.Add("ee3", pmhd->efld.x3e);
     f.Add("pedge", presist->pedge);
   }
+  if (presist->excise) presist->QaccFaceSolve(false);
   presist->AddImexSources(pdriver, istage);
+  if (presist->excise) presist->QaccFaceSolve(true);
   if (estage >= pdriver->nexp_stages) return;
   if (probe) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, istage, "Ib");
@@ -651,6 +784,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
   const int je = (indcs.nx2 > 1) ? indcs.je : js;
   const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
   auto pst = presist->pst;
+  const bool excise = presist->excise;
+  auto exc = presist->exc;
 
   par_for("resist_impl_cell", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
@@ -658,6 +793,19 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
     resistive::LoadMetric(adm, m, k, j, i, pm);
     const Real sg = resistive::SqrtDet(pm.g);
     const Real isg = 1.0/sg;
+    if (excise && exc(m, k, j, i) == 1) {
+      // A2: no cell solve; u = 0 and sigma dt = 0 (the face solves use the active side)
+      for (int a = 0; a < 3; ++a) {
+        const Real ra = FaceAvg(ef, a, m, k, j, i)*isg;
+        cw(m, resistive::kWU + a, k, j, i) = 0.0;
+        cw(m, resistive::kWR + a, k, j, i) = ra;
+        cw(m, resistive::kWB + a, k, j, i) = FaceAvg(bf, a, m, k, j, i)*isg;
+        if (proto) cw(m, resistive::kWE + a, k, j, i) = ra;
+      }
+      cw(m, resistive::kWS, k, j, i) = 0.0;
+      if (proto) cw(m, resistive::kWF, k, j, i) = 0.0;
+      return;
+    }
     Real gu[NSPMETRIC];
     resistive::MetricInverse(pm.g, gu);
     Real cons[NCONS];
@@ -814,6 +962,9 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver *pdriver,
   auto rs = pdriver->impl_src_e;
   const int s = istage - 1;
   const int nn[3] = {n1, n2, n3};
+  const bool excise = presist->excise;
+  auto exc = presist->exc;
+  if (excise) presist->QaccFaceSolve(false);
   for (int d = 0; d < 3; ++d) {
     const int iu = (d == 0) ? n1 : n1-1;
     const int ju = (d == 1) ? n2 : n2-1;
@@ -823,11 +974,30 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver *pdriver,
       int cL[3] = {i, j, k}, cR[3] = {i, j, k};
       cL[d] = (cL[d] - 1 < 0) ? 0 : cL[d] - 1;
       cR[d] = (cR[d] > nn[d] - 1) ? nn[d] - 1 : cR[d];
+      if (excise) {
+        // A2: frozen between two excised cells; one-sided (active side) next to one
+        const bool xl = exc(m, cL[2], cL[1], cL[0]) == 1;
+        const bool xr = exc(m, cR[2], cR[1], cR[0]) == 1;
+        if (xl && xr) {
+          rs(s, m, d, k, j, i) = 0.0;
+          return;
+        }
+      }
       resistive::PointMetric pm;
       resistive::ZeroMetric(pm);
       resistive::AddMetric(adm, m, cL[2], cL[1], cL[0], 0.5, pm);
       resistive::AddMetric(adm, m, cR[2], cR[1], cR[0], 0.5, pm);
       const Real sg = resistive::SqrtDet(pm.g);
+      if (excise) {
+        // face metric from both cells; cell data from the active side only
+        const bool xl = exc(m, cL[2], cL[1], cL[0]) == 1;
+        const bool xr = exc(m, cR[2], cR[1], cR[0]) == 1;
+        if (xl) {
+          for (int c = 0; c < 3; ++c) cL[c] = cR[c];
+        } else if (xr) {
+          for (int c = 0; c < 3; ++c) cR[c] = cL[c];
+        }
+      }
       Real ul[3], ur[3], B[3], R[3];
       for (int a = 0; a < 3; ++a) {
         ul[a] = cw(m, resistive::kWU + a, cL[2], cL[1], cL[0]);
@@ -852,6 +1022,7 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver *pdriver,
       ex(m, k, j, i) = enew;
     });
   }
+  if (excise) presist->QaccFaceSolve(true);
   if (probe) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, istage, "Ic");
     f.Add("pst", presist->pst);
@@ -1020,6 +1191,12 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
     if (doffon) f.Add("doff", doff_);
   }
 
+  // A2: excised cells are reset to the excision state (v = 0) with the current E, B
+  const bool excise = presist->excise;
+  auto exc = presist->exc;
+  const Real dexc = excise ? pmy_pack->pcoord->coord_data.dexcise : 0.0;
+  const Real texc = excise ? pmy_pack->pcoord->coord_data.texcise : 0.0;
+
   int nerr = 0;
   Kokkos::parallel_reduce("resist_c2p", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
   KOKKOS_LAMBDA(const int idx, int &sumerr) {
@@ -1062,6 +1239,32 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
     if (proto) {
       flag = static_cast<int>(cw(m, resistive::kWF, k, j, i));
       cw(m, resistive::kWF, k, j, i) = 0.0;
+    }
+    if (excise && exc(m, k, j, i) == 1) {
+      prim[PRH] = dexc/mb;
+      prim[PTM] = texc;
+      for (int n = 0; n < nscal; ++n) prim[PYF + n] = w0_(m, nmhd + n, k, j, i);
+      prim[PPR] = ps_.GetEOS().GetPressure(prim[PRH], prim[PTM], &prim[PYF]);
+      ps_.PrimToCon(prim, cons, bz, g);
+      w0_(m, IDN, k, j, i) = dexc;
+      w0_(m, IVX, k, j, i) = 0.0;
+      w0_(m, IVY, k, j, i) = 0.0;
+      w0_(m, IVZ, k, j, i) = 0.0;
+      w0_(m, IPR, k, j, i) = prim[PPR];
+      temp_(m, 0, k, j, i) = texc;
+      for (int a = 0; a < 3; ++a) {
+        bcc_(m, a, k, j, i) = bcc[a];
+        emc_(m, resistive::kEX + a, k, j, i) =
+            (doffon && !emcsplit) ? E[a] - doff_(m, a, k, j, i) : E[a];
+        emc_(m, resistive::kBX + a, k, j, i) = B[a];
+      }
+      u0_(m, IDN, k, j, i) = cons[CDN]*sg;
+      u0_(m, IM1, k, j, i) = (cons[CSX] + s_em[0])*sg;
+      u0_(m, IM2, k, j, i) = (cons[CSY] + s_em[1])*sg;
+      u0_(m, IM3, k, j, i) = (cons[CSZ] + s_em[2])*sg;
+      u0_(m, IEN, k, j, i) = (cons[CTA] + e_em)*sg;
+      for (int n = 0; n < nscal; ++n) u0_(m, nmhd + n, k, j, i) = cons[CYD + n]*sg;
+      return;
     }
     const bool solved = (flag & resistive::kFlagSolved) != 0;
     const bool flagged = (flag & resistive::kFlagFallback) != 0;
@@ -1113,6 +1316,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
         const Real eps = sqrt(fmax(resistive::Dot(pm.g, de, de), 0.0))/sqrt(b2);
         plog.Add(flagged ? resistive::kLogEpsFlagged : resistive::kLogEpsUnflagged, bm,
                  eps);
+        // A2 layer log: |E - E_solve|/|B| at Chebyshev distance 1-2 from the excision
+        if (excise && exc(m, k, j, i) == 2) plog.Add(resistive::kLogExcLayer, bm, eps);
       }
       if (doffon) {
         Real dc[3];
@@ -1216,6 +1421,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePrimToCon(int il, int iu, int 
 #define INSTANTIATE_RESISTIVE(EOSPolicy, ErrorPolicy) \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::QueueResistiveTasks(); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver*, int); \
+template TaskStatus \
+    DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveCoordTerms(Driver*, int); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre1(Driver*, int); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePre2(Driver*, int); \
 template TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2PPre(Driver*, int); \

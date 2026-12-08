@@ -112,8 +112,10 @@ struct SigmaMHist {
 // (set, magn bin). Written to <basename>.rlog.txt at the rhist times; not carried
 // across restarts. kLogDoff (resistive_d4 = offset|offset_emc, 07 v2.10 §3.2.5(g)):
 // |dE_c|/|B| of all interior cells at every recorded c2p.
+// kLogExcLayer (Step 3 A2, excision on only): eps_D4 of cells at Chebyshev distance 1-2
+// from the excised region.
 enum LogSet {kLogEpsUnflagged = 0, kLogEpsFlagged = 1, kLogFADeficit = 2, kLogDoff = 3,
-             kNLogSets = 4};
+             kLogExcLayer = 4, kNLogSets = 5};
 constexpr int kLogBins = 58;
 
 struct ProtoLog {

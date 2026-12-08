@@ -302,3 +302,15 @@ def test_z4c_user_outer_bc_cylindrical_axisym_2d_fails():
         assert "user outer boundaries are not supported" in out, out[-2000:]
     finally:
         testutils.cleanup()
+
+
+# D-031: CCE worldtube output has no Cartoon mapping and is fatal under 2D Cartoon. The
+# 2D deck carries <cce> num_radii = 0 (accepted, covered by the succeeds test above).
+def test_cce_cylindrical_axisym_2d_fails():
+    try:
+        rc, out = _run_deck(Z4C_2D_INPUT, ["cce/num_radii=1"])
+        assert rc != 0
+        assert "CCE worldtube output (<cce> num_radii > 0) is not supported" in out, \
+            out[-2000:]
+    finally:
+        testutils.cleanup()

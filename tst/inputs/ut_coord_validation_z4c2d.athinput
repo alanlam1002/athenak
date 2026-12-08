@@ -49,5 +49,9 @@ tlim       = 0.0
 <z4c>
 diss       = 0.0
 
+# D-031: present so that tests can set cce/num_radii > 0 on the command line; 0 = no CCE
+<cce>
+num_radii  = 0
+
 <problem>
 pgen_name  = z4c_cartoon_test

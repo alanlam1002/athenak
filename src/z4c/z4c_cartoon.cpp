@@ -294,6 +294,13 @@ void Z4c::CartoonSetup(ParameterInput *pin) {
       pin->GetBoolean("z4c", "dump_horizon_0")) {
     fatal("2D Cartoon: horizon dumps (dump_horizon_N) are not supported");
   }
+  // D-031: the CCE worldtube dump decomposes on Cartesian spheres over the whole 3D
+  // volume; it has no Cartoon mapping. (read without adding a default, as above)
+  if (pin->DoesParameterExist("cce", "num_radii") &&
+      pin->GetInteger("cce", "num_radii") > 0) {
+    fatal("2D Cartoon: CCE worldtube output (<cce> num_radii > 0) is not supported "
+          "(D-031)");
+  }
   const BoundaryFace somm_faces[3] = {BoundaryFace::outer_x1, BoundaryFace::inner_x2,
                                       BoundaryFace::outer_x2};
   // M2b: outflow/diode/vacuum on the outer x1 face and both x2 faces get the

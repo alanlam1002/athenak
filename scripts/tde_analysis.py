@@ -32,6 +32,8 @@ RUNS = {
     'c340_P10_dx64': dict(segs=f'{R}/c340_p10/P64', tp=459.8, rp=10.0, dx='1/64', note='R-303 (iii): P10 at dx 1/64 with 32^3 (same tree), 8 nodes'),
     'c350_R50_fine': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c350_R50_fine/shadow/R50pre,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c350_R50_fine/shadow/A1', tp=448.90, rp=5.0, dx='1/32',
                           note='R50 from P with the fine hole (amr_level_bh 5) + dual_energy_excision_guard (C-317/C-318); c336 R50 cut at P (mirror R50pre: hst from checkpoints/P, red rows t <= t_p, dumps before P), then c350 A1 (mirror: its deck as parfile.par)'),
+    'c353_R66_fine': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c353_R66_fine/shadow/R66pre,/lus/flare/projects/CompactBinaryMerger/tlam/athenak_run/cfc/c353_r66fine/A1', tp=448.25, rp=6.6, dx='1/32',
+                          note='R66 rerun from P with the debris-aware fine hole + excision guard (c353, run in the c285 chain); c336 R66 cut at P (mirror R66pre), then c353 A1'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
     'c338_T4a0': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s1,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s2,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
                       note='a = 0 twin of Kerr K-033 T4 (V5c flyby, beta 0.33, tilted into x-y), wip/kerr b35/b37; red outputs from s3; no trumpet geodesic overlay'),

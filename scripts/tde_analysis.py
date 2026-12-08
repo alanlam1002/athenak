@@ -30,6 +30,8 @@ RUNS = {
     'c336_R50': dict(segs=f'{R}/c336_deep/R50', tp=448.90, rp=5.0, dx='1/32', note='deep-encounter test (user 2026-12-04), tde_ham 0.5 M'),
     'c340_P10_dx32': dict(segs=f'{R}/c340_p10/P32', tp=459.8, rp=10.0, dx='1/32', note='R-303 (iii): P10 science deck, 1/32 partner of c340_P10_dx64, 2 nodes'),
     'c340_P10_dx64': dict(segs=f'{R}/c340_p10/P64', tp=459.8, rp=10.0, dx='1/64', note='R-303 (iii): P10 at dx 1/64 with 32^3 (same tree), 8 nodes'),
+    'c350_R50_fine': dict(segs=f'{R}/c336_deep/R50,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c350_R50_fine/shadow/A1', tp=448.90, rp=5.0, dx='1/32',
+                          note='R50 from P with the fine hole (amr_level_bh 5) + dual_energy_excision_guard (C-317/C-318); c336 R50 to P, then c350 A1 (mirror dir: its deck as parfile.par)'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
     'c338_T4a0': dict(segs=f'{R}/c338_t4a0/s1,{R}/c338_t4a0/s2,{R}/c338_t4a0/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
                       note='a = 0 twin of Kerr K-033 T4 (V5c flyby, beta 0.33, tilted into x-y), wip/kerr b35/b37; red outputs from s3; no trumpet geodesic overlay'),

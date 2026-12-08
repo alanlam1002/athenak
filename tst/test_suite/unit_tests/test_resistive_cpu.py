@@ -19,7 +19,7 @@ def test_resistive_unit_2d():
 
 
 def test_resistive_edge_metric(tmp_path):
-    """D1: resistive::EdgeMetricT (the EdgeSolve metric) vs analytic Kerr-Schild
+    """S3-U (D1): resistive::EdgeMetricT (the EdgeSolve metric) vs analytic Kerr-Schild
     at edges, order >= 1.9."""
     with open("inputs/ut_resistive.athinput") as f:
         text = f.read()
@@ -31,7 +31,7 @@ def test_resistive_edge_metric(tmp_path):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           universal_newlines=True)
     assert proc.returncode == 0, proc.stdout
-    assert "D1 EdgeMetric KS order >= 1.9 (finest)" in proc.stdout, proc.stdout
+    assert "S3-U a=0.9 beta3 order >= 1.9" in proc.stdout, proc.stdout
     assert "ALL PASSED" in proc.stdout, proc.stdout
 
 

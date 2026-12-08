@@ -1523,9 +1523,10 @@ void RunK8(const int ntrial) {
   Report("K8b FA: condition 2 (deficit <= 1e-3)", defmax, 1.0e-3);
 }
 
-// D1 (07 v2.17, DECISIONS 17): EdgeMetricT (the EdgeSolve metric) of the four cells
-// around an edge vs the exact Kerr-Schild ADM metric at the edge (spin 0.9, Cartesian
-// radius 2..20), over 4 levels of h; second order expected.
+// S3-U (07 v2.19 4.1 "Step 3 gate"; D1): EdgeMetricT (the EdgeSolve metric) of the four
+// cells around an edge vs the exact Kerr-Schild ADM metric at the edge, KS radius
+// r in [1.5, 20] M, a in {0, 0.9}, h = 0.4/2^l (l = 0..3): L-inf order >= 1.9 at the
+// finest pair for every gamma_ij, alpha, beta^i; a constant metric reproduced exactly.
 // Opt-in: <problem> edge_metric_test = true.
 void KSAdm(const Real x[3], const Real spin, resistive::PointMetric &pm) {
   Real gl[4][4], gu[4][4];
@@ -1536,49 +1537,70 @@ void KSAdm(const Real x[3], const Real spin, resistive::PointMetric &pm) {
   for (int d = 0; d < 3; ++d) pm.beta[d] = -gu[0][d+1]/gu[0][0];
 }
 
+// component n: 0..5 gamma (S11..S33), 6 alpha, 7..9 beta^i
+constexpr int kNMetComp = NSPMETRIC + 4;
+Real MetricComp(const resistive::PointMetric &p, const int n) {
+  if (n < NSPMETRIC) return p.g[n];
+  if (n == NSPMETRIC) return p.alpha;
+  return p.beta[n - NSPMETRIC - 1];
+}
+
 Real MetricDiff(const resistive::PointMetric &p, const resistive::PointMetric &q) {
-  Real e = fabs(p.alpha - q.alpha);
-  for (int n = 0; n < NSPMETRIC; ++n) e = fmax(e, fabs(p.g[n] - q.g[n]));
-  for (int d = 0; d < 3; ++d) e = fmax(e, fabs(p.beta[d] - q.beta[d]));
+  Real e = 0.0;
+  for (int n = 0; n < kNMetComp; ++n) {
+    e = fmax(e, fabs(MetricComp(p, n) - MetricComp(q, n)));
+  }
   return e;
 }
 
 void RunEdgeMetric(const int ntrial) {
   using resistive::PointMetric;
-  const Real spin = 0.9;
+  const char *cname[kNMetComp] = {"g11", "g12", "g13", "g22", "g23", "g33", "alpha",
+                                  "beta1", "beta2", "beta3"};
   const int nlev = 4;
-  Real err[nlev];
-  for (int l = 0; l < nlev; ++l) {
-    const Real h = 0.4/static_cast<Real>(1 << l);
-    err[l] = 0.0;
-    uint64_t s = 0xED6EULL;
-    for (int t = 0; t < ntrial; ++t) {
-      const int kk = static_cast<int>(SplitMix(s)%3);
-      const Real rad = Uniform(s, 2.0, 20.0);
-      const Real mu = Uniform(s, -1.0, 1.0), ph = Uniform(s, 0.0, 2.0*M_PI);
-      const Real xe[3] = {rad*sqrt(1.0 - mu*mu)*cos(ph), rad*sqrt(1.0 - mu*mu)*sin(ph),
-                          rad*mu};
-      // edge at idx = 0; cell c sits at xe + (c + 1/2) h in the transverse directions
-      const int idx[3] = {0, 0, 0}, act[3] = {1, 1, 1};
-      PointMetric avg, ex;
-      resistive::EdgeMetricT(kk, idx, act, idx, [&](const int c[3], PointMetric &q) {
-        Real xc[3] = {xe[0], xe[1], xe[2]};
-        for (int d = 0; d < 3; ++d) {
-          if (d != kk) xc[d] += (c[d] + 0.5)*h;
+  for (const Real spin : {0.0, 0.9}) {
+    Real err[nlev][kNMetComp];
+    for (int l = 0; l < nlev; ++l) {
+      const Real h = 0.4/static_cast<Real>(1 << l);
+      for (int n = 0; n < kNMetComp; ++n) err[l][n] = 0.0;
+      uint64_t s = 0xED6EULL;
+      for (int t = 0; t < ntrial; ++t) {
+        const int kk = static_cast<int>(SplitMix(s)%3);
+        const Real r = Uniform(s, 1.5, 20.0);
+        const Real mu = Uniform(s, -1.0, 1.0), ph = Uniform(s, 0.0, 2.0*M_PI);
+        const Real sth = sqrt(1.0 - mu*mu);
+        // KS Cartesian position of KS radius r, polar cosine mu, azimuth ph
+        const Real xe[3] = {sth*(r*cos(ph) - spin*sin(ph)),
+                            sth*(r*sin(ph) + spin*cos(ph)), r*mu};
+        // edge at idx = 0; cell c sits at xe + (c + 1/2) h in the transverse directions
+        const int idx[3] = {0, 0, 0}, act[3] = {1, 1, 1};
+        PointMetric avg, ex;
+        resistive::EdgeMetricT(kk, idx, act, idx, [&](const int c[3], PointMetric &q) {
+          Real xc[3] = {xe[0], xe[1], xe[2]};
+          for (int d = 0; d < 3; ++d) {
+            if (d != kk) xc[d] += (c[d] + 0.5)*h;
+          }
+          KSAdm(xc, spin, q);
+        }, avg);
+        KSAdm(xe, spin, ex);
+        for (int n = 0; n < kNMetComp; ++n) {
+          err[l][n] = fmax(err[l][n], fabs(MetricComp(avg, n) - MetricComp(ex, n)));
         }
-        KSAdm(xc, spin, q);
-      }, avg);
-      KSAdm(xe, spin, ex);
-      err[l] = fmax(err[l], MetricDiff(avg, ex));
+      }
+    }
+    for (int n = 0; n < kNMetComp; ++n) {
+      char nm[64], buf[240];
+      std::snprintf(nm, sizeof(nm), "S3-U a=%.1f %s Linf", spin, cname[n]);
+      std::snprintf(buf, sizeof(buf), "%.3e %.3e %.3e %.3e; orders %.3f %.3f %.3f",
+                    err[0][n], err[1][n], err[2][n], err[3][n],
+                    log2(err[0][n]/err[1][n]), log2(err[1][n]/err[2][n]),
+                    log2(err[2][n]/err[3][n]));
+      ReportOnly(nm, buf);
+      // error ratio of the finest pair <= 2^-1.9 (order >= 1.9)
+      std::snprintf(nm, sizeof(nm), "S3-U a=%.1f %s order >= 1.9", spin, cname[n]);
+      Report(nm, err[3][n]/err[2][n], pow(2.0, -1.9));
     }
   }
-  char buf[240];
-  std::snprintf(buf, sizeof(buf), "Linf h=0.4..0.05: %.3e %.3e %.3e %.3e; orders "
-                "%.3f %.3f %.3f", err[0], err[1], err[2], err[3], log2(err[0]/err[1]),
-                log2(err[1]/err[2]), log2(err[2]/err[3]));
-  ReportOnly("D1 EdgeMetric vs KS (a=0.9)", buf);
-  // error ratio of the finest pair <= 2^-1.9 (order >= 1.9)
-  Report("D1 EdgeMetric KS order >= 1.9 (finest)", err[3]/err[2], pow(2.0, -1.9));
 
   // a constant metric is reproduced to roundoff
   Real ce = 0.0;
@@ -1595,7 +1617,7 @@ void RunEdgeMetric(const int ntrial) {
                            [&](const int *, PointMetric &qq) { qq = q; }, avg);
     ce = fmax(ce, MetricDiff(avg, q));
   }
-  Report("D1 EdgeMetric constant metric exact", ce, 1.0e-15);
+  Report("S3-U constant metric exact", ce, 0.0);
 }
 
 //----------------------------------------------------------------------------------------

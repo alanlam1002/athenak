@@ -3,6 +3,7 @@
 tde_analysis.py (RUNS) that have .red outputs. Read-only on the runs.
 
   dmde_all.png    (1/M) dM/d(E/dE) of every model at t - t_p = +50, +150 and the model's last time (one panel each);
+  dmde_row.png    one panel per model in a row, each at t - t_p = -50, 0, +50, +150 and its last time;
                   dE = R*/r_t^2 (the in-run histogram's unit), M = the histogram's own mass (r_BH >= red_hist_rcut).
   rhomax_all.png  rho_max/rho_c0 against t - t_p for every model (log and linear panels).
 
@@ -76,6 +77,30 @@ def main():
     fig.suptitle('dM/dE of every model (E = -u_t - 1 in the hole frame; dotted = the 1/32 partner of a 1/64 run)')
     fig.tight_layout(); fig.savefig(f'{a.out}/dmde_all.png', dpi=95); plt.close(fig)
 
+    # dM/dE, one panel per model in a row (each: t - t_p = -50, 0, +50, +150 and its last time)
+    fig, ax = plt.subplots(1, len(names), figsize=(4.2*len(names), 4.8), sharey=True, squeeze=False)
+    tcol = plt.get_cmap('plasma')
+    for q, n in zip(ax[0], names):
+        r = RUNS[n]; tp = r['tp']; R = dmde_rows(r['segs'].split(','))
+        if R is not None:
+            td, hn = R
+            want = [-50.0, 0.0, 50.0, 150.0, None]
+            for k, dtp in enumerate(want):
+                tt = td[-1] if dtp is None else tp + dtp
+                if not (td[0] - 1 <= tt <= td[-1] + 1):
+                    continue
+                i = int(np.argmin(np.abs(td - tt)))
+                if abs(td[i] - tt) > 2.5 or (dtp is not None and dtp >= td[-1] - tp - 5):
+                    continue
+                q.step(EDGES[:-1], np.maximum(hn[i]/0.1, 1e-6), where='post', color=tcol(0.85*k/(len(want) - 1)), lw=1.3,
+                       label=f't-t_p={td[i] - tp:.0f}')
+        q.set_yscale('log'); q.set_ylim(1e-3, 3); q.set_xlim(-3, 3); q.grid(alpha=.3); q.axvline(0, color='k', lw=0.6)
+        q.set_title(f"{n}\n(r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})", fontsize=9)
+        q.set_xlabel(r'$E/\Delta E$'); q.legend(fontsize=7, loc='lower center')
+    ax[0][0].set_ylabel(r'$(1/M)\,dM/d(E/\Delta E)$')
+    fig.suptitle('dM/dE per model (in-run, r_BH >= 3; dE = R*/r_t^2), ordered by beta')
+    fig.tight_layout(); fig.savefig(f'{a.out}/dmde_row.png', dpi=95); plt.close(fig)
+
     # rho_max
     fig, ax = plt.subplots(1, 2, figsize=(16, 5.2))
     for n in names:
@@ -92,7 +117,7 @@ def main():
     ax[0].legend(fontsize=7); ax[0].set_title('maximum density, whole run (log)'); ax[1].set_title('around pericentre (linear)')
     fig.suptitle('rho_max evolution of every model (in-run tde_tier1; dotted = the 1/32 partner of a 1/64 run)')
     fig.tight_layout(); fig.savefig(f'{a.out}/rhomax_all.png', dpi=95); plt.close(fig)
-    print('models:', ', '.join(names)); print('->', f'{a.out}/dmde_all.png', f'{a.out}/rhomax_all.png')
+    print('models:', ', '.join(names)); print('->', f'{a.out}/dmde_all.png', f'{a.out}/dmde_row.png', f'{a.out}/rhomax_all.png')
 
 
 if __name__ == '__main__':

@@ -50,6 +50,7 @@
 #include "mesh/mesh.hpp"
 #include "mesh/prolongation.hpp"
 #include "coordinates/cell_locations.hpp"
+#include "coordinates/cartesian_ks.hpp"
 #include "eos/eos.hpp"
 #include "eos/ideal_c2p_mhd.hpp"
 #include "eos/primitive-solver/primitive_solver.hpp"
@@ -60,6 +61,7 @@
 #include "dyn_grmhd/dyn_grmhd.hpp"
 #include "eos/primitive_solver_hyd.hpp"
 #include "dyn_grmhd/resistive/resistive_params.hpp"
+#include "dyn_grmhd/resistive/resistive_mesh_util.hpp"
 #include "dyn_grmhd/resistive/resistive_em.hpp"
 #include "dyn_grmhd/resistive/conductivity.hpp"
 #include "dyn_grmhd/resistive/resistive_diagnostics.hpp"
@@ -1521,6 +1523,81 @@ void RunK8(const int ntrial) {
   Report("K8b FA: condition 2 (deficit <= 1e-3)", defmax, 1.0e-3);
 }
 
+// D1 (07 v2.17, DECISIONS 17): EdgeMetricT (the EdgeSolve metric) of the four cells
+// around an edge vs the exact Kerr-Schild ADM metric at the edge (spin 0.9, Cartesian
+// radius 2..20), over 4 levels of h; second order expected.
+// Opt-in: <problem> edge_metric_test = true.
+void KSAdm(const Real x[3], const Real spin, resistive::PointMetric &pm) {
+  Real gl[4][4], gu[4][4];
+  ComputeMetricAndInverse(x[0], x[1], x[2], false, spin, gl, gu);
+  pm.g[S11] = gl[1][1]; pm.g[S12] = gl[1][2]; pm.g[S13] = gl[1][3];
+  pm.g[S22] = gl[2][2]; pm.g[S23] = gl[2][3]; pm.g[S33] = gl[3][3];
+  pm.alpha = 1.0/sqrt(-gu[0][0]);
+  for (int d = 0; d < 3; ++d) pm.beta[d] = -gu[0][d+1]/gu[0][0];
+}
+
+Real MetricDiff(const resistive::PointMetric &p, const resistive::PointMetric &q) {
+  Real e = fabs(p.alpha - q.alpha);
+  for (int n = 0; n < NSPMETRIC; ++n) e = fmax(e, fabs(p.g[n] - q.g[n]));
+  for (int d = 0; d < 3; ++d) e = fmax(e, fabs(p.beta[d] - q.beta[d]));
+  return e;
+}
+
+void RunEdgeMetric(const int ntrial) {
+  using resistive::PointMetric;
+  const Real spin = 0.9;
+  const int nlev = 4;
+  Real err[nlev];
+  for (int l = 0; l < nlev; ++l) {
+    const Real h = 0.4/static_cast<Real>(1 << l);
+    err[l] = 0.0;
+    uint64_t s = 0xED6EULL;
+    for (int t = 0; t < ntrial; ++t) {
+      const int kk = static_cast<int>(SplitMix(s)%3);
+      const Real rad = Uniform(s, 2.0, 20.0);
+      const Real mu = Uniform(s, -1.0, 1.0), ph = Uniform(s, 0.0, 2.0*M_PI);
+      const Real xe[3] = {rad*sqrt(1.0 - mu*mu)*cos(ph), rad*sqrt(1.0 - mu*mu)*sin(ph),
+                          rad*mu};
+      // edge at idx = 0; cell c sits at xe + (c + 1/2) h in the transverse directions
+      const int idx[3] = {0, 0, 0}, act[3] = {1, 1, 1};
+      PointMetric avg, ex;
+      resistive::EdgeMetricT(kk, idx, act, idx, [&](const int c[3], PointMetric &q) {
+        Real xc[3] = {xe[0], xe[1], xe[2]};
+        for (int d = 0; d < 3; ++d) {
+          if (d != kk) xc[d] += (c[d] + 0.5)*h;
+        }
+        KSAdm(xc, spin, q);
+      }, avg);
+      KSAdm(xe, spin, ex);
+      err[l] = fmax(err[l], MetricDiff(avg, ex));
+    }
+  }
+  char buf[240];
+  std::snprintf(buf, sizeof(buf), "Linf h=0.4..0.05: %.3e %.3e %.3e %.3e; orders "
+                "%.3f %.3f %.3f", err[0], err[1], err[2], err[3], log2(err[0]/err[1]),
+                log2(err[1]/err[2]), log2(err[2]/err[3]));
+  ReportOnly("D1 EdgeMetric vs KS (a=0.9)", buf);
+  // error ratio of the finest pair <= 2^-1.9 (order >= 1.9)
+  Report("D1 EdgeMetric KS order >= 1.9 (finest)", err[3]/err[2], pow(2.0, -1.9));
+
+  // a constant metric is reproduced to roundoff
+  Real ce = 0.0;
+  uint64_t s = 0xC0457ULL;
+  for (int t = 0; t < ntrial; ++t) {
+    RandomState r;
+    MakeRandomState(t, r);
+    PointMetric avg, q;
+    for (int n = 0; n < NSPMETRIC; ++n) q.g[n] = r.g[n];
+    q.alpha = Uniform(s, 0.1, 1.0);
+    for (int d = 0; d < 3; ++d) q.beta[d] = Uniform(s, -0.5, 0.5);
+    const int idx[3] = {0, 0, 0}, act[3] = {1, 1, 1};
+    resistive::EdgeMetricT(t%3, idx, act, idx,
+                           [&](const int *, PointMetric &qq) { qq = q; }, avg);
+    ce = fmax(ce, MetricDiff(avg, q));
+  }
+  Report("D1 EdgeMetric constant metric exact", ce, 1.0e-15);
+}
+
 //----------------------------------------------------------------------------------------
 //! \fn ProblemGenerator::ResistiveUnitTests()
 
@@ -1561,6 +1638,9 @@ void ProblemGenerator::ResistiveUnitTests(ParameterInput *pin, const bool restar
   RunK7<DevExeSpace>("device", ntrial);
   RunK7<Kokkos::DefaultHostExecutionSpace>("host", ntrial);
   RunK8(pin->GetOrAddInteger("problem", "ntrial_k8", 2048));
+  if (pin->GetOrAddBoolean("problem", "edge_metric_test", false)) {
+    RunEdgeMetric(ntrial);
+  }
   {
     PSH eosh("resistive_ut_eos", pmy_mesh_->pmb_pack, pin);
     eosh.ps.GetEOSMutable().SetGamma(kGam);

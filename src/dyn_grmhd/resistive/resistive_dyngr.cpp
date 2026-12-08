@@ -920,9 +920,9 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
       const int a = (kk + 1)%3, b = (kk + 2)%3;
       const int idx[3] = {i, j, k};
 
-      // metric: average of the (up to) four cells sharing the edge
+      // metric: average of the (up to) four cells sharing the edge (D1)
       PointMetric pm;
-      ZeroMetric(pm);
+      EdgeMetric(adm, m, kk, idx, act, lo, pm);
       Real E4[2][2][3], B4[2][2][3], E40[2][2][3], B40[2][2][3];
       for (int sa = 0; sa < 2; ++sa) {
         for (int sb = 0; sb < 2; ++sb) {
@@ -930,7 +930,6 @@ TaskStatus ResistiveDynGR::EdgeSolve(Driver *d, int stage) {
           c[kk] = idx[kk];
           c[a] = act[a] ? idx[a] - 1 + sa : lo[a];
           c[b] = act[b] ? idx[b] - 1 + sb : lo[b];
-          AddMetric(adm, m, c[2], c[1], c[0], 0.25, pm);
           const Real wa = (sa == 0) ? 0.5 : -0.5;
           const Real wb = (sb == 0) ? 0.5 : -0.5;
           for (int n = 0; n < kNEMC; ++n) {

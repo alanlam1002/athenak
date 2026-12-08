@@ -18,6 +18,23 @@ def test_resistive_unit_2d():
                   ["mesh/nx3=1", "meshblock/nx3=1", "problem/ntrial=512"])
 
 
+def test_resistive_edge_metric(tmp_path):
+    """D1: resistive::EdgeMetricT (the EdgeSolve metric) vs analytic Kerr-Schild
+    at edges, order >= 1.9."""
+    with open("inputs/ut_resistive.athinput") as f:
+        text = f.read()
+    keys = "edge_metric_test = true\nntrial_k5 = 512\nntrial_k8 = 128\n"
+    text = text.replace("<problem>\n", "<problem>\n" + keys, 1)
+    inp = tmp_path / "ut_edge_metric.athinput"
+    inp.write_text(text)
+    proc = subprocess.run(["./athena", "-i", str(inp), "problem/ntrial=512"],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True)
+    assert proc.returncode == 0, proc.stdout
+    assert "D1 EdgeMetric KS order >= 1.9 (finest)" in proc.stdout, proc.stdout
+    assert "ALL PASSED" in proc.stdout, proc.stdout
+
+
 _lwave = ["time/nlim=0", "time/tlim=0", "mesh/nx2=1", "mesh/nx3=1",
           "meshblock/nx2=1", "meshblock/nx3=1", "mesh_refinement/refinement=none",
           "job/basename=ResistGuard"]

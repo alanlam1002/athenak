@@ -54,6 +54,41 @@ void AddMetric(const adm::ADM::ADM_vars &adm, const int m, const int k, const in
   for (int a = 0; a < 3; ++a) pm.beta[a] += w*q.beta[a];
 }
 
+// D1 (07 v2.17 D1, DECISIONS 17): metric at an edge along kk = average of the (up to)
+// four cells sharing it, accumulated corner by corner (sa outer, sb inner) with weight
+// 1/4. load(c, q) fills q at cell c[3] (x1, x2, x3 order); in an inactive transverse
+// direction the single cell lo[] is used. Templated on the loader so the KS unit test
+// runs the same code on an analytic metric.
+template <typename Loader>
+KOKKOS_INLINE_FUNCTION
+void EdgeMetricT(const int kk, const int idx[3], const int act[3], const int lo[3],
+                 const Loader &load, PointMetric &pm) {
+  const int a = (kk + 1)%3, b = (kk + 2)%3;
+  ZeroMetric(pm);
+  for (int sa = 0; sa < 2; ++sa) {
+    for (int sb = 0; sb < 2; ++sb) {
+      int c[3];
+      c[kk] = idx[kk];
+      c[a] = act[a] ? idx[a] - 1 + sa : lo[a];
+      c[b] = act[b] ? idx[b] - 1 + sb : lo[b];
+      PointMetric q;
+      load(c, q);
+      for (int n = 0; n < NSPMETRIC; ++n) pm.g[n] += 0.25*q.g[n];
+      pm.alpha += 0.25*q.alpha;
+      for (int d = 0; d < 3; ++d) pm.beta[d] += 0.25*q.beta[d];
+    }
+  }
+}
+
+KOKKOS_INLINE_FUNCTION
+void EdgeMetric(const adm::ADM::ADM_vars &adm, const int m, const int kk,
+                const int idx[3], const int act[3], const int lo[3], PointMetric &pm) {
+  EdgeMetricT(kk, idx, act, lo,
+              [&](const int c[3], PointMetric &q) {
+                LoadMetric(adm, m, c[2], c[1], c[0], q);
+              }, pm);
+}
+
 KOKKOS_INLINE_FUNCTION
 Real MetricDet(const Real g[NSPMETRIC]) {
   return g[S11]*g[S22]*g[S33] + 2.0*g[S12]*g[S13]*g[S23]

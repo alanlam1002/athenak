@@ -205,6 +205,7 @@ dexcise     = 1.0e-24   # = <mhd> dfloor
 texcise     = 1.0e-22   # = <mhd> tfloor
 
 <mhd>
+dual_energy_excision_guard = true   # 2026-12-08 (user: "the excision guard in all decks"; K-020, C-317): keep the excision reset of dense gas (c354: bitwise on P18)
 atm_ceiling = true               # c285 (R-271 addendum, user-approved 2026-11-22): cold grid-rest reset for rho < 100 dfloor
 atm_ceiling_factor = 100.0
 atm_ceiling_K = 1.2346626297e-2  # = the star's adiabat K0 (B.1)

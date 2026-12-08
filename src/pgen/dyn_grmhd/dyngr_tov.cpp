@@ -1065,6 +1065,13 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       }
     }
     user_ref_func = &TDERefineTracker;
+    // amr_bh_debris (R-306 item 3): the debris-aware hole floor for tde_track too; read only
+    // when the key exists (off: no keys added, no restart hook)
+    TDEBhDebReadParams(pin);
+    if (tde_deb.bhdeb) {
+      user_rst_save_func = &TDEBhDebSave;
+      TDEBhDebStage(pin, restart);
+    }
   } else if (amr_cond == "tde_debris") {
     // BH box (shared with tde_track) and, for amr_dryrun, tde_track's own debris cut
     tde_ref.rad_bh      = pin->GetOrAddReal("problem", "amr_radius_bh", 2.0);
@@ -1118,21 +1125,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     // the key exists (default off), so decks without it keep their parameter dump.
     tde_deb.bind = pin->DoesParameterExist("problem", "amr_bind_policy") &&
                    pin->GetBoolean("problem", "amr_bind_policy");
-    // amr_bh_debris (R-306 item 3; tde_debris_refine.hpp): read only when the key exists
-    // (default off), so decks without it keep their parameter dump and the run is bitwise.
-    tde_deb.bhdeb = pin->DoesParameterExist("problem", "amr_bh_debris") &&
-                    pin->GetBoolean("problem", "amr_bh_debris");
-    if (tde_deb.bhdeb) {
-      auto rd = [&](const char *k, Real d) {
-        return pin->DoesParameterExist("problem", k) ? pin->GetReal("problem", k) : d;
-      };
-      tde_deb.lev_bh_debris = pin->DoesParameterExist("problem", "amr_level_bh_debris") ?
-                              pin->GetInteger("problem", "amr_level_bh_debris") : 5;
-      tde_deb.bhdeb_rwatch = rd("amr_bh_debris_rwatch", 2.0*tde_ref.rad_bh);
-      tde_deb.bhdeb_rho = rd("amr_bh_debris_rho", 1.0e-10*tde_deb.rho_ref);
-      tde_deb.bhdeb_dmrate = rd("amr_bh_debris_dmrate", 0.0);
-      tde_deb.bhdeb_release = rd("amr_bh_debris_release", 50.0);
-    }
+    TDEBhDebReadParams(pin);   // amr_bh_debris (R-306 item 3): read only when the key exists
     if (tde_deb.bind) {
       tde_deb.bind_eunb        = pin->GetReal("problem", "amr_bind_eunb");
       tde_deb.bind_r_unb       = pin->GetOrAddReal("problem", "amr_bind_r_unb", 30.0);
@@ -1585,6 +1578,8 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
   // puncture position (moves on the grid with <cfc> puncture_moving; Phase 2 M1)
   Real xbh[3] = {0.0, 0.0, 0.0};
   if (pmbp->pcfc != nullptr) { pmbp->pcfc->BHPosition(pmbp->pmesh->time, xbh); }
+  // amr_bh_debris (R-306 item 3): amr_level_bh, or the debris level while debris is near
+  const int lev_bh_now = TDEBhDebLevel(pmbp, xbh, 50);
   const Real r2_bh      = SQR(tde_ref.rad_bh);
   const Real r2_bh_fine = SQR(tde_ref.rad_bh_fine);
   const Real rho_cut    = tde_ref.rho_frac*rho_max;
@@ -1658,7 +1653,7 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
     Real d2_bh = dist2_to_block(xbh[0], xbh[1], xbh[2]);
 
     int want = -1;
-    if (d2_bh < r2_bh)                          { want = std::max(want, tde_ref.lev_bh); }
+    if (d2_bh < r2_bh)                          { want = std::max(want, lev_bh_now); }
     if (r2_bh_fine > 0.0 && d2_bh < r2_bh_fine) { want = std::max(want, tde_ref.lev_bh_fine); }
     bool deb_hot = false, deb_warm = false;
     bool fin_hot = false, fin_warm = false;   // the fine level (fine_on only)

@@ -33,7 +33,7 @@ RUNS = {
     'c350_R50_fine': dict(segs=f'{R}/c336_deep/R50,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c350_R50_fine/shadow/A1', tp=448.90, rp=5.0, dx='1/32',
                           note='R50 from P with the fine hole (amr_level_bh 5) + dual_energy_excision_guard (C-317/C-318); c336 R50 to P, then c350 A1 (mirror dir: its deck as parfile.par)'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
-    'c338_T4a0': dict(segs=f'{R}/c338_t4a0/s1,{R}/c338_t4a0/s2,{R}/c338_t4a0/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
+    'c338_T4a0': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s1,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s2,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
                       note='a = 0 twin of Kerr K-033 T4 (V5c flyby, beta 0.33, tilted into x-y), wip/kerr b35/b37; red outputs from s3; no trumpet geodesic overlay'),
     'c203_P10': dict(segs=f'{R}/c203_chain/L32_P10_r82', tp=459.8, rp=10.0, dx='1/32', note='P10 (no red outputs; animation only)'),
 }

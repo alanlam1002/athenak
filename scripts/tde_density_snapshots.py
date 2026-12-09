@@ -32,6 +32,8 @@ sys.path.insert(0, os.path.join(HERE, '..', 'vis', 'python'))
 sys.path.insert(0, HERE)
 import bin_convert as bc                 # noqa: E402
 import tde_elliptical_orbit_ic as ic     # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 
 def par(pfile, block, key):
@@ -95,7 +97,7 @@ def main():
     ap.add_argument('--global-half', type=float, default=40.0)
     ap.add_argument('--local-half', type=float, default=None,
                     help='star-frame half-width (default 3x the t=0 stellar radius)')
-    ap.add_argument('--rt', type=float, default=16.4, help='tidal radius, areal r_g')
+    ap.add_argument('--rt', type=float, default=RT, help='tidal radius, areal r_g (tde_star.RT)')
     ap.add_argument('--rp', type=float, default=10.0, help='design periapsis, areal r_g')
     ap.add_argument('--com', type=float, default=1e-2, help='CoM cut / rho_max')
     ap.add_argument('--decades', type=float, default=10.0, help='colour range below rhoc')

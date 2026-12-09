@@ -26,6 +26,9 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import dmde_scale  # noqa: E402  (R-310)
 
 
 def load_red(dirs, var):
@@ -146,8 +149,9 @@ def main():
         for tt in [tp - 50, tp, tp + 50, tp + 100, tp + 150, td[-1]]:
             if td[0] <= tt <= td[-1]:
                 n = int(np.argmin(np.abs(td - tt)))
-                ax[0].step(edges[:-1], hn[n] / 0.1, where='post', label=f't-t_p={td[n] - tp:.0f}')
-        ax[0].set_yscale('log'); ax[0].set_ylim(1e-3, 3); ax[0].set_xlabel(r'$E/\Delta E$'); ax[0].set_ylabel(r'$(1/M)dM/d(E/\Delta E)$')
+                sc = dmde_scale(D['dE'][keep][n]) if 'dE' in D else dmde_scale(0.677 / 16.4 ** 2)   # R-310: into tde_star.DE
+                ax[0].step(edges[:-1] * sc, hn[n] / (0.1 * sc), where='post', label=f't-t_p={td[n] - tp:.0f}')
+        ax[0].set_yscale('log'); ax[0].set_ylim(1e-3, 3); ax[0].set_xlabel(r'$E/\Delta E$  ($\Delta E = R_*/r_t^2$, TOV star)'); ax[0].set_ylabel(r'$(1/M)dM/d(E/\Delta E)$')
         ax[0].legend(fontsize=7); ax[0].set_title('dM/dE (in-run, r>=rcut)')
         ax[1].plot(td - tp, F); ax[1].axhline(a.frozen_tol, color='r', ls=':'); ax[1].set_yscale('log')
         ax[1].set_title(f'frozen metric (window {a.frozen_window:.0f} M)'); ax[1].set_xlabel(r'$t-t_p$')

@@ -40,11 +40,12 @@ import bin_convert as bc                 # noqa: E402
 import tde_elliptical_orbit_ic as ic     # noqa: E402
 import orbit_invariants as oi            # noqa: E402
 from tde_density_snapshots import analytic_orbit, par   # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 RUN = '/lus/flare/projects/CompactBinaryMerger/tlam/athenak_run/cfc'
 TDE = 'cfc_tde_wd_imbh_parabolic_tracker'
 ISO = 'cfc_wd_isolated'
-RT = 16.4
 # label: (run dir, basename, design r_p or None, colour, linestyle)
 RUNS = {
     'rp08':      (f'{RUN}/tde_parabolic_rp08_ens1', TDE, 8, '#08306b', '-'),

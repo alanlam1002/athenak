@@ -327,7 +327,7 @@ dr          = 2e-4      # npoints*dr = 2.0, ~3x the star's own R_*=0.677
 b_norm      = 0.0       # unmagnetized
 pcut        = 1e-6
 magindex    = 1
-star_center_x1 = 0.0  # ~1.83x the tidal radius (r_t=16.4) -- release point
+star_center_x1 = 0.0  # the star sits at the origin (comoving gauge); the hole is released from puncture_x1-3 (R-310: old "1.83 r_t" comment removed)
 star_center_x2 = 0.0     # puncture always fixed at the origin
 star_center_x3 = 0.0
 star_vel_x1 = -0.14145025   # c134: --x0 82 --periapsis 10 --box 128
@@ -338,6 +338,8 @@ amr_condition   = tde_track   # enrolls TDERefineTracker -- THE feature this
                                 # fixture exists to test.
 amr_bh_debris = true   # 2026-12-09 (R-307(a); user rule 2026-12-07 "keep a fine hole if the debris falls straight into that coarse region"): debris-aware hole floor, defaults (bitwise when not triggered, c351 G2)
 red_hist_rcut = 0      # 2026-12-09 (R-308 item 1): tde_dmde over every included cell (the excision is already masked); captured cells split out (hEcap)
+red_rstar = 0.690799     # 2026-12-09 (R-310 as resolved: R* = the TOV areal surface, `TOV INITIAL DATA`; M* = 7.46932e-5)
+red_rt = 16.403         # r_t = R*(M_BH/M*)^(1/3); tde_dmde bins in dE = R*/r_t^2 = 2.567e-3 (was the default 0.677/16.4^2 = 2.517e-3)
 amr_radius_bh   = 2.0          # fine box around the fixed puncture
 amr_density_frac = 1.0e-2      # debris region: rho > amr_density_frac*rho_max
 amr_level_bh = 3   # coarse hole (user 2026-11-25; was 5): dx 1/4 around the puncture (C-268, C-270c)

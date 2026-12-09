@@ -20,7 +20,7 @@ pass --rcut 3 to reproduce analyses made before that date. The accreted mass is 
 (tde_tier1 M_acc_rest; the user history). E is normalised by dE = R_*/r_t^2 (geometric,
 G = c = M_BH = 1).
 
-    tde_dmde.py RST [RST ...] [--rcut 0] [--rstar 0.677] [--rt 16.4] [--out f.npz]
+    tde_dmde.py RST [RST ...] [--rcut 0] [--rstar R_STAR] [--rt RT] (tde_star.py: the TOV star) [--out f.npz]
 """
 import argparse
 import os
@@ -33,6 +33,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import rst_tree as R   # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 GAM = 5.0 / 3.0
 
@@ -196,6 +198,35 @@ def cells(fn, rcut=3.0, nscal=1):
                 betaz=cat(Bzs), xdot=xdot)
 
 
+def captured(c, mbh=None):
+    """R-308 item 2 (as the in-run tde_dmde's hEcap, tde_reductions.hpp SchwCaptured): per cell, captured by the
+    hole in Schwarzschild. e = 1 + E = -u_t; L = |X x u| (u_i covariant, X relative to x_BH); areal R = sqrt(g_xx) r
+    (psi^4 = g_xx, conformally flat); inward: X . v < 0 with v^i = alpha V^i - beta_H^i the hole-frame coordinate
+    velocity. Captured if L < sqrt(12) M, or e^2 >= V_max(L) and (e < 1 or inward), or R < R_max(L) and e^2 < V_max.
+    mbh: the hole's mass (default: <cfc> puncture_mass of the restart's parameter copy, else 1)."""
+    if mbh is None:
+        m = re.search(r'^puncture_mass\s*=\s*([-+.\deE]+)', c['par'], re.M)
+        mbh = float(m.group(1)) if m else 1.0
+    X = c['x'] - c['xbh'][0]; Y = c['y'] - c['xbh'][1]; Z = c['z'] - c['xbh'][2]
+    r = np.sqrt(X * X + Y * Y + Z * Z)
+    lx = Y * c['uz'] - Z * c['uy']; ly = Z * c['ux'] - X * c['uz']; lz = X * c['uy'] - Y * c['ux']
+    L = np.sqrt(lx * lx + ly * ly + lz * lz)
+    R = r * np.sqrt(c['psi4'])
+    vx = c['alpha'] * c['vx'] - (c['betax'] - c['xdot'][0])
+    vy = c['alpha'] * c['vy'] - (c['betay'] - c['xdot'][1])
+    vz = c['alpha'] * c['vz'] - (c['betaz'] - c['xdot'][2])
+    inward = (X * vx + Y * vy + Z * vz) < 0.0
+    e = 1.0 + c['E']; l2 = L * L; lc2 = 12.0 * mbh * mbh
+    cap = ~(l2 >= lc2)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rmx = (l2 - L * np.sqrt(np.maximum(l2 - lc2, 0.0))) / (2.0 * mbh)
+        vmx = (1.0 - 2.0 * mbh / rmx) * (1.0 + l2 / (rmx * rmx))
+    over = e * e >= vmx
+    cap |= (~cap) & over & ((e < 1.0) | inward)
+    cap |= (l2 >= lc2) & (~over) & (R < rmx)
+    return cap, mbh
+
+
 def hist(E, dM, dE, edges):
     hm, _ = np.histogram(E / dE, bins=edges, weights=dM)
     return hm / dM.sum() / np.diff(edges)          # (1/M) dM/d(E/dE)
@@ -205,21 +236,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('rst', nargs='+')
     ap.add_argument('--rcut', type=float, default=0.0)   # R-308 item 1 (was 3.0)
-    ap.add_argument('--rstar', type=float, default=0.677)
-    ap.add_argument('--rt', type=float, default=16.4)
+    ap.add_argument('--rstar', type=float, default=R_STAR)
+    ap.add_argument('--rt', type=float, default=RT)
     ap.add_argument('--out', default=None)
     a = ap.parse_args()
     dE = a.rstar / a.rt**2
     edges = np.linspace(-4, 4, 81)
     res = {}
     for fn in a.rst:
-        tt, E, EB, dM = energies(fn, a.rcut)
+        c = cells(fn, a.rcut)
+        tt, E, EB, dM = c['t'], c['E'], c['EB'], c['dM']
+        cap, mbh = captured(c)
         H, HB = hist(E, dM, dE, edges), hist(EB, dM, dE, edges)
         fb, fbB = dM[E < 0].sum() / dM.sum(), dM[EB < 0].sum() / dM.sum()
         core = dM[np.abs(E / dE) < 0.25].sum() / dM.sum()
         print(f'{fn.split("/")[-2]}/{fn.split("/")[-1]}: t={tt:.2f} M_in={dM.sum():.6e} '
               f'bound {fb:.4f} (Bernoulli {fbB:.4f}) |E|<0.25dE {core:.4f}')
-        res[fn] = dict(t=tt, H=H, HB=HB, fb=fb, fbB=fbB, M=dM.sum())
+        fcap = dM[cap].sum() / dM.sum(); fcapb = dM[cap & (E < 0)].sum() / dM.sum()
+        print(f'    R-308 split (M_BH {mbh:.10g}): captured {fcap:.4e} (of it bound {fcapb:.4e}); '
+              f'fallback-eligible (E<0, not captured) {fb - fcapb:.4f}; escaping {1 - fb - (fcap - fcapb):.4f}')
+        Hc = np.histogram(E[cap] / dE, bins=edges, weights=dM[cap])[0] / dM.sum() / np.diff(edges)
+        res[fn] = dict(t=tt, H=H, HB=HB, Hcap=Hc, fb=fb, fbB=fbB, fcap=fcap, fcapb=fcapb, M=dM.sum())
     if a.out:
         np.savez(a.out, edges=edges, dE=dE, **{f'{k}_{i}': v for i, (fn, r) in
                  enumerate(res.items()) for k, v in r.items()})

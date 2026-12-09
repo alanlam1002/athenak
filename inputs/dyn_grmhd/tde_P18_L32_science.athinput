@@ -49,15 +49,8 @@
 # controller (athenak a55466a0, corrected trumpet Ahat0 per item 77, psi^6 capped inside r_iso 0.3 M), star pinned at the origin, BH released from x = -30,
 # BH box at L4, star/debris L4, to t = 200. Trumpet Ahat0 now carries psi^6 (item 77,
 # user decision): the Q1 comparison mixes gauge + K fix; K77_q1_rst5 isolates the K effect.
-# prod_ensemble1 member: parabolic TDE scan, design periapsis R_areal=10 r_g (E=1),
-# solve_interval=1 (calibration: L drift 6x smaller than si=10). IC from
-# scripts/tde_parabolic_orbit_ic.py --x0 30 --periapsis 10. Otherwise = cfc_tde_wd_imbh_parabolic_tracker.athinput.
-# PARABOLIC-ORBIT variant of cfc_tde_wd_imbh_elliptic_tracker.athinput.
-# Same WD (TOV rhoc/kappa/Gamma=5/3, M_*=7.47e-5 = 0.75 Msun), same IMBH
-# (puncture_mass=1.0 = 1e4 Msun), same release point (30,0,0) = 1.83 r_t, same
-# DESIGN periapsis R_areal=10.0 r_g (penetration beta = r_t/r_p = 1.64), same mesh
-# and region-tracker AMR. ONLY the orbit changes: Killing energy E=1 (marginally
-# bound) instead of the elliptic E=0.976865.
+# THIS deck's orbit and star: see <problem> star_center/star_vel (tde_parabolic_orbit_ic.py --x0 82 --periapsis 18) and
+# red_rstar/red_rt (TOV star R* = 0.6908, M* = 7.469e-5, r_t = 16.40, beta = 0.91). (R-310 item 4: the old P10 header removed.)
 #
 # ORBIT. scripts/tde_parabolic_orbit_ic.py. For E=1 the Schwarzschild turning-point
 # condition gives L^2 = 2 r_p^2/(r_p-2) exactly, so L=5 (elliptic: 4.391). Released at
@@ -341,7 +334,7 @@ dr          = 2e-4      # npoints*dr = 2.0, ~3x the star's own R_*=0.677
 b_norm      = 0.0       # unmagnetized
 pcut        = 1e-6
 magindex    = 1
-star_center_x1 = 0.0  # ~1.83x the tidal radius (r_t=16.4) -- release point
+star_center_x1 = 0.0  # the star sits at the origin (comoving gauge); the hole is released from puncture_x1-3 (R-310: old "1.83 r_t" comment removed)
 star_center_x2 = 0.0     # puncture always fixed at the origin
 star_center_x3 = 0.0
 star_vel_mode = coordinate   # R-289 (a) (C-257): star_vel is the BH-frame coordinate velocity V = alpha0 v - beta0, held through InitializeMetric
@@ -353,6 +346,8 @@ amr_condition   = tde_track   # enrolls TDERefineTracker -- THE feature this
                                 # fixture exists to test.
 amr_bh_debris = true   # 2026-12-09 (R-307(a); user rule 2026-12-07 "keep a fine hole if the debris falls straight into that coarse region"): debris-aware hole floor, defaults (bitwise when not triggered, c351 G2)
 red_hist_rcut = 0      # 2026-12-09 (R-308 item 1): tde_dmde over every included cell (the excision is already masked); captured cells split out (hEcap)
+red_rstar = 0.690799     # 2026-12-09 (R-310 as resolved: R* = the TOV areal surface, `TOV INITIAL DATA`; M* = 7.46932e-5)
+red_rt = 16.403         # r_t = R*(M_BH/M*)^(1/3); tde_dmde bins in dE = R*/r_t^2 = 2.567e-3 (was the default 0.677/16.4^2 = 2.517e-3)
 amr_radius_bh   = 2.0          # fine box around the fixed puncture
 amr_density_frac = 1.0e-2      # debris region: rho > amr_density_frac*rho_max
 amr_level_debris_fine = 6   # c203 variant A at the equal cut (R-239 item 4)

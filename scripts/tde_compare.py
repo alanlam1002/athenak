@@ -4,7 +4,7 @@ tde_analysis.py (RUNS) that have .red outputs. Read-only on the runs.
 
   dmde_all.png    (1/M) dM/d(E/dE) of every model at t - t_p = +50, +150 and the model's last time (one panel each);
   dmde_row.png / dmde_col.png  one panel per model in a row / a column, each at t - t_p = -50, 0, +50, +150 and the last time;
-                  dE = R*/r_t^2 (the in-run histogram's unit), M = the histogram's own mass (r_BH >= red_hist_rcut).
+                  dE = R*/r_t^2 of the TOV star (tde_star.DE; in-run rows converted with their own dE column, R-310), M = the histogram's own mass (r_BH >= red_hist_rcut).
   rhomax_all.png  rho_max/rho_c0 against t - t_p for every model (log and linear panels).
 
     tde_compare.py OUTDIR [--runs a,b,...] [--rhoc 3.24e-4]
@@ -19,7 +19,8 @@ import matplotlib.pyplot as plt
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from tde_red_dashboard import load_red   # noqa: E402
-from tde_analysis import RUNS, has_red, RT   # noqa: E402
+from tde_analysis import RUNS, has_red   # noqa: E402
+from tde_star import RT, dmde_scale   # noqa: E402  (R-310: the TOV star)
 
 EDGES = -4 + 0.1*np.arange(81)
 
@@ -34,7 +35,9 @@ def dmde_rows(dirs):
     keep = ~((H1 < 0).any(1) | (HB < 0).any(1))   # fixred overflow rows of old binaries (C-306)
     core = np.array([D[f'hE[{EDGES[b]:.1f},{EDGES[b + 1]:.1f})'][keep] for b in range(80)]).T
     tot = H1[keep].sum(1)
-    return D['time'][keep], core/np.maximum(tot[:, None], 1e-300)
+    # R-310: each row's bins are in its own dE column's unit; sc converts x = E/dE_row into E/tde_star.DE
+    sc = np.array([dmde_scale(x) for x in D['dE'][keep]]) if 'dE' in D else np.full(int(keep.sum()), dmde_scale(0.677 / 16.4 ** 2))
+    return D['time'][keep], core/np.maximum(tot[:, None], 1e-300), sc
 
 
 def per_model(names, out, layout):
@@ -47,7 +50,7 @@ def per_model(names, out, layout):
     for q, n in zip(axs, names):
         r = RUNS[n]; tp = r['tp']; R = dmde_rows(r['segs'].split(','))
         if R is not None:
-            td, hn = R
+            td, hn, sc = R
             want = [-50.0, 0.0, 50.0, 150.0, None]
             for k, dtp in enumerate(want):
                 tt = td[-1] if dtp is None else tp + dtp
@@ -56,7 +59,7 @@ def per_model(names, out, layout):
                 i = int(np.argmin(np.abs(td - tt)))
                 if abs(td[i] - tt) > 2.5 or (dtp is not None and dtp >= td[-1] - tp - 5):
                     continue
-                q.step(EDGES[:-1], np.maximum(hn[i]/0.1, 1e-6), where='post', color=tcol(0.85*k/(len(want) - 1)), lw=1.3,
+                q.step(EDGES[:-1]*sc[i], np.maximum(hn[i]/(0.1*sc[i]), 1e-6), where='post', color=tcol(0.85*k/(len(want) - 1)), lw=1.3,
                        label=f't-t_p={td[i] - tp:.0f}')
         q.set_yscale('log'); q.set_ylim(1e-3, 3); q.set_xlim(-3, 3); q.grid(alpha=.3); q.axvline(0, color='k', lw=0.6)
         ttl = f"{n} (r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})"
@@ -93,7 +96,7 @@ def main():
         R = dmde_rows(dirs)
         if R is None:
             continue
-        td, hn = R
+        td, hn, sc = R
         lab = f"{n} (r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})"
         for k, dtp in enumerate([50.0, 150.0, None]):
             tt = td[-1] if dtp is None else tp + dtp
@@ -102,7 +105,7 @@ def main():
             i = int(np.argmin(np.abs(td - tt)))
             if abs(td[i] - tt) > 2.5:
                 continue
-            ax[k].step(EDGES[:-1], np.maximum(hn[i]/0.1, 1e-6), where='post', color=col[n], ls=ls[n], lw=1.4,
+            ax[k].step(EDGES[:-1]*sc[i], np.maximum(hn[i]/(0.1*sc[i]), 1e-6), where='post', color=col[n], ls=ls[n], lw=1.4,
                        label=f"{lab}" + (f": t-t_p={td[i] - tp:.0f}" if dtp is None else ''))
     for k, ttl in enumerate(['t - t_p = +50', 't - t_p = +150', "each model's last time"]):
         ax[k].set_yscale('log'); ax[k].set_ylim(1e-3, 3); ax[k].set_xlim(-3, 3); ax[k].grid(alpha=.3)

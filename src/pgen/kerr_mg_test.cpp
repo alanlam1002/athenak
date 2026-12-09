@@ -451,6 +451,30 @@ void RunVector(ParameterInput *pin, MeshBlockPack *pmbp, Mesh *pm,
         std::printf("\n");
       }
     }
+    // K-028l: then trunc_cycles truncated V-cycles (depth trunc_depth block levels, trunc_nbot
+    // pairs at the bottom; KMG VTRC), then post_vcycles full V-cycles (KMG VPOST)
+    {
+      const int ntc = pin->GetOrAddInteger(B, "trunc_cycles", 0);
+      const int tdep = pin->GetOrAddInteger(B, "trunc_depth", 1);
+      const int tnb = pin->GetOrAddInteger(B, "trunc_nbot", 1);
+      const int npv = pin->GetOrAddInteger(B, "post_vcycles", 0);
+      if (ntc > 0) {
+        std::vector<Real> dt = drv.RunTruncCycles(&dv, ntc, tdep, tnb);
+        if (Root()) {
+          std::printf("KMG VTRC %s depth %d nbot %d:", tok.c_str(), tdep, tnb);
+          for (Real x : dt) std::printf(" %.6e", x);
+          std::printf("\n");
+        }
+      }
+      if (npv > 0) {
+        std::vector<Real> dp = drv.RunCycles(&dv, npv);
+        if (Root()) {
+          std::printf("KMG VPOST %s:", tok.c_str());
+          for (Real x : dp) std::printf(" %.6e", x);
+          std::printf("\n");
+        }
+      }
+    }
     drv.MaybeDumpDefect();   // K-028b: env KERR_DEFDUMP=problem:<dir> (first run only; inert unset)
     Real cmax[3], crms[3];
     long cn[3];

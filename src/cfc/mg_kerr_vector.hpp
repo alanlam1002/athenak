@@ -122,6 +122,12 @@ class MGKerrVectorDriver : public MultigridDriver {
   //! coarse correction; each colour after the to-finer fill sequence (FillCoarse, exchange,
   //! PhysicalBoundary, ProlongateFC), a last fill after the pair
   void SmoothFinestOnly(Driver *pdriver, int nsweep);
+  //! K-028l (test only): ncyc truncated V-cycles over the finest block level and depth
+  //! coarser block levels (depth <= 2 keeps to the block levels: no root/octet transfer).
+  //! The bottom level gets nbot smoothing pairs after its FAS RHS and no correction from
+  //! below (uold = u one level down, so the prolongated correction is exactly zero).
+  //! Returns the defect after each cycle (first entry: before).
+  std::vector<Real> RunTruncCycles(Driver *pdriver, int ncyc, int depth, int nbot);
   //! def = s + S(V*)/h^2 on the finest block level, max over the components, by class;
   //! KerrOpStats::max_s7 holds max |S - S_flat|/h^2 here (0 on a flat metric)
   KerrOpStats OperatorTest(bool exact_edges, bool poison_corners);

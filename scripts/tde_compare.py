@@ -29,9 +29,9 @@ def dmde_rows(dirs):
     D = load_red(dirs, 'tde_dmde')
     if D is None:
         return None
-    hk = [k for k in D if k.startswith('hE[')]
+    hk = [k for k in D if k.startswith('hE[') or k.startswith('hE(')]   # '(a,b]' = the E < -4 dE wings (bins 91-101); omitted before 2026-12-09
     H1 = np.array([D[k] for k in hk]).T
-    HB = np.array([D[k] for k in D if k.startswith('hEB[')]).T
+    HB = np.array([D[k] for k in D if k.startswith('hEB[') or k.startswith('hEB(')]).T
     keep = ~((H1 < 0).any(1) | (HB < 0).any(1))   # fixred overflow rows of old binaries (C-306)
     core = np.array([D[f'hE[{EDGES[b]:.1f},{EDGES[b + 1]:.1f})'][keep] for b in range(80)]).T
     tot = H1[keep].sum(1)

@@ -125,9 +125,9 @@ def main():
         summ['tier1']['drift'] = {k: float(T[k][-1] / T[k][0] - 1) for k in ('M', 'E_Killing', 'L_z')}
     # ---- dmde
     if D is not None:
-        hk = [k for k in D if k.startswith('hE[')]
+        hk = [k for k in D if k.startswith('hE[') or k.startswith('hE(')]   # '(a,b]' = the E < -4 dE wings (bins 91-101); omitted before 2026-12-09
         H1 = np.array([D[k] for k in hk]).T
-        HB = np.array([D[k] for k in D if k.startswith('hEB[')]).T
+        HB = np.array([D[k] for k in D if k.startswith('hEB[') or k.startswith('hEB(')]).T
         bad = (H1 < 0).any(1) | (HB < 0).any(1)
         summ['dmde_rows_dropped_negative'] = int(bad.sum())
         keep = ~bad

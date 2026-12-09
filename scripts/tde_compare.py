@@ -5,7 +5,7 @@ tde_analysis.py (RUNS) that have .red outputs. Read-only on the runs.
   dmde_all.png    (1/M) dM/d(E/dE) of every model at t - t_p = +50, +150 and the model's last time (one panel each);
   dmde_row.png / dmde_col.png  one panel per model in a row / a column, each at t - t_p = -50, 0, +50, +150 and the last time;
                   dE = R*/r_t^2 of the TOV star (tde_star.DE; in-run rows converted with their own dE column, R-310), M = the histogram's own mass (r_BH >= red_hist_rcut).
-  rhomax_all.png  rho_max/rho_c0 against t - t_p for every model (log and linear panels).
+  rhomax_all.png  rho_max/rho_c0 against t - t_p for every model (log and linear panels); rhomax_peri.png the linear one alone.
 
     tde_compare.py OUTDIR [--runs a,b,...] [--rhoc 3.24e-4]
 Default runs: every red run in RUNS except the superseded c336_R50 (its post-pericentre rows are the pre-guard
@@ -136,7 +136,20 @@ def main():
     ax[0].legend(fontsize=7); ax[0].set_title('maximum density, whole run (log)'); ax[1].set_title('around pericentre (linear)')
     fig.suptitle('rho_max evolution of every model (in-run tde_tier1; dotted = the 1/32 partner of a 1/64 run)')
     fig.tight_layout(); fig.savefig(f'{a.out}/rhomax_all.png', dpi=95); plt.close(fig)
-    print('models:', ', '.join(names)); print('->', f'{a.out}/dmde_all.png', f'{a.out}/dmde_row.png', f'{a.out}/dmde_col.png', f'{a.out}/rhomax_all.png')
+
+    # the right panel alone: rho_max around pericentre (linear)
+    fig, q = plt.subplots(figsize=(9, 5.6))
+    for n in names:
+        r = RUNS[n]; T = load_red(r['segs'].split(','), 'tde_tier1')
+        if T is None:
+            continue
+        q.plot(T['time'] - r['tp'], T['rho_max']/a.rhoc, color=col[n], ls=ls[n], lw=1.5,
+               label=f"{n} (r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})")
+    q.set_xlim(-60, 200); q.set_ylim(0, 1.9); q.axvline(0, color='k', lw=0.6); q.grid(alpha=.3)
+    q.set_xlabel(r'$t - t_p$ [M]'); q.set_ylabel(r'$\rho_{max}/\rho_{c,0}$'); q.legend(fontsize=8)
+    q.set_title('maximum density around pericentre (in-run tde_tier1)')
+    fig.tight_layout(); fig.savefig(f'{a.out}/rhomax_peri.png', dpi=110); plt.close(fig)
+    print('models:', ', '.join(names)); print('->', f'{a.out}/dmde_all.png', f'{a.out}/dmde_row.png', f'{a.out}/dmde_col.png', f'{a.out}/rhomax_all.png', f'{a.out}/rhomax_peri.png')
 
 
 if __name__ == '__main__':

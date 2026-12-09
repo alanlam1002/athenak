@@ -14,11 +14,13 @@ in P, then (R-002 conventions)
   E   = -u_t - 1 = alpha W - beta^i u_i - 1,  u_i = S_i/(D h)      (primary)
   E_B = -h u_t - 1                                                   (Bernoulli)
   dM  = sqrt(gamma) D dV.
-Cells with r_BH < rcut are excluded (excision region); the excised/accreted mass is
-reported separately from the user history. E is normalised by dE = R_*/r_t^2 (geometric,
+Cells with r_BH < rcut are excluded. Default rcut = 0 since 2026-12-09 (R-308 item 1: the in-run
+tde_dmde masks the excision itself, and a 3 M cut drops real debris in the deep encounters R66/R50);
+pass --rcut 3 to reproduce analyses made before that date. The accreted mass is reported separately
+(tde_tier1 M_acc_rest; the user history). E is normalised by dE = R_*/r_t^2 (geometric,
 G = c = M_BH = 1).
 
-    tde_dmde.py RST [RST ...] [--rcut 3] [--rstar 0.677] [--rt 16.4] [--out f.npz]
+    tde_dmde.py RST [RST ...] [--rcut 0] [--rstar 0.677] [--rt 16.4] [--out f.npz]
 """
 import argparse
 import os
@@ -202,7 +204,7 @@ def hist(E, dM, dE, edges):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('rst', nargs='+')
-    ap.add_argument('--rcut', type=float, default=3.0)
+    ap.add_argument('--rcut', type=float, default=0.0)   # R-308 item 1 (was 3.0)
     ap.add_argument('--rstar', type=float, default=0.677)
     ap.add_argument('--rt', type=float, default=16.4)
     ap.add_argument('--out', default=None)

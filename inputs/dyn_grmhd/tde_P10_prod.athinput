@@ -336,6 +336,8 @@ star_vel_x3    =  0.0         # scripts/tde_parabolic_orbit_ic.py --x0 30 --peri
 user_hist   = true       # enrolls TOVHistory (rho-max, alpha-min)
 amr_condition   = tde_track   # enrolls TDERefineTracker -- THE feature this
                                 # fixture exists to test.
+amr_bh_debris = true   # 2026-12-09 (R-307(a); user rule 2026-12-07 "keep a fine hole if the debris falls straight into that coarse region"): debris-aware hole floor, defaults (bitwise when not triggered, c351 G2)
+red_hist_rcut = 0      # 2026-12-09 (R-308 item 1): tde_dmde over every included cell (the excision is already masked); captured cells split out (hEcap)
 amr_radius_bh   = 2.0          # fine box around the fixed puncture
 amr_density_frac = 1.0e-2      # debris region: rho > amr_density_frac*rho_max
 amr_level_bh = 3   # coarse hole (user 2026-11-25; was 5): dx 1/4 around the puncture (C-268, C-270c)

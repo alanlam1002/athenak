@@ -567,12 +567,14 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     L.push_back("M_BH"); V.push_back(pmbp->pcfc->puncture_mass_);
   }
   // R-307(b) / R-308 item 3: the rest-mass budget from <mhd> mass_closure (eos/mass_closure.hpp;
-  // MCLOSE_RUN's items as running totals of the whole run, restarts included). Signs: the
-  // M_acc_rest / M_out_bdry columns are mass REMOVED (>= 0 normally), the others are signed
-  // additions to the grid. M_grid = M0 - M_acc_rest - M_out_bdry + M_floor_add + M_zone_net
-  // + M_regrid + M_other_c2p + M_close_res: the residual is round-off (plus any item the
-  // closure books outside these, e.g. a restart without the parameter copy). M_grid itself is
-  // the closure's exact grid mass, which must equal M + M_excl above (a warning if not).
+  // MCLOSE_RUN's items as running totals of the whole run, restarts included). M_acc_rest* are
+  // the rest mass REMOVED by the excision resets (lapse mask; r < r_f), >= 0 normally; the dM_*
+  // columns are signed changes of the grid mass (dM_out_bdry: removed through the outer
+  // boundary). Closure: R_close_seg = M_grid - M_seg_start - (this segment's items) is MCLOSE's
+  // residual, live (round-off); M0_inferred = M_grid + M_acc_rest + dM_out_bdry - dM_floor_add
+  // - dM_zone_net - dM_regrid - dM_other_c2p - R_close_seg is the run's starting grid mass the
+  // budget implies (compare with the first segment's MCLOSE_START M_start). M_star = <mhd>
+  // mass_closure_mstar (the tolerance unit). M_grid must equal M + M_excl (a warning if not).
   mclose::MassClosure *mc = (pmbp->pdyngr != nullptr) ? pmbp->pdyngr->pmclose : nullptr;
   if (mc != nullptr && mc->On()) {
     auto ci = [mc](int n) { return mc->CumItem(n); };
@@ -585,14 +587,21 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     const Real rgd = ci(mclose::iRegrid);
     const Real oth = ci(mclose::iCrec) + ci(mclose::iUpdate) + ci(mclose::iRkCoef)
                      + ci(mclose::iRestart) + ci(mclose::iOther);
-    const Real m0 = mc->MStar(), mg = mc->MLastEnd();
-    const Real res = mg - (m0 - (acc_lapse + acc_rf) - outb + fadd + zone + rgd + oth);
-    const char *bl[12] = {"M0", "M_grid", "M_acc_rest", "M_acc_rest_lapse", "M_acc_rest_rf",
-                          "M_out_bdry", "M_floor_add", "M_zone_net", "M_regrid",
-                          "M_other_c2p", "M_close_res", "M_flux_into_mask"};
-    const Real bv[12] = {m0, mg, acc_lapse + acc_rf, acc_lapse, acc_rf, outb, fadd, zone, rgd,
-                         oth, res, ci(mclose::iFexc)};
-    for (int q = 0; q < 12; ++q) { L.push_back(bl[q]); V.push_back(bv[q]); }
+    const Real mg = mc->MLastEnd();
+    Real segsum = 0.0;
+    for (int n = 0; n < mclose::kNItem; ++n) {
+      if (n == mclose::iRestart || n == mclose::iFexc) continue;
+      segsum += mc->SegItem(n);
+    }
+    const Real rseg = mg - mc->MSegStart() - segsum;
+    const Real m0 = mg + (acc_lapse + acc_rf) + outb - fadd - zone - rgd - oth - rseg;
+    const char *bl[13] = {"M_grid", "M_acc_rest", "M_acc_rest_lapse", "M_acc_rest_rf",
+                          "dM_out_bdry", "dM_floor_add", "dM_zone_net", "dM_regrid",
+                          "dM_other_c2p", "R_close_seg", "M0_inferred", "M_star",
+                          "F_into_mask"};
+    const Real bv[13] = {mg, acc_lapse + acc_rf, acc_lapse, acc_rf, outb, fadd, zone, rgd, oth,
+                         rseg, m0, mc->MStar(), ci(mclose::iFexc)};
+    for (int q = 0; q < 13; ++q) { L.push_back(bl[q]); V.push_back(bv[q]); }
     RedCheckEq("tde_tier1", "M + M_excl != M_grid (mass_closure)",
                s[2*kT1Bins] + s[2*kT1Bins + 1], mg, pm->time);
   }

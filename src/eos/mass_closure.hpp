@@ -231,6 +231,8 @@ class MassClosure {
   Real CumItem(int n) const { return cum[n].Val(); }
   Real MLastEnd() const { return m_last_end.Val(); }
   Real MStar() const { return mstar; }
+  Real SegItem(int n) const { return seg[n].Val(); }   // this segment's item n
+  Real MSegStart() const { return m_start.Val(); }     // the grid mass at this segment's start
   // exact before/after mass around a change outside the stages (F1 unmask, regrid path)
   void MarkBefore();
   void MarkAfter(int item);

@@ -146,8 +146,10 @@ def main():
         summ['dmde_frozen'] = {'window': a.frozen_window, 'tol': a.frozen_tol, 't_first': froz[0] if froz else None,
                                'F_last': float(F[-1]) if len(F) and np.isfinite(F[-1]) else None}
         fig, ax = plt.subplots(1, 4, figsize=(20, 4.6))
+        drawn = []
         for tt in [tp - 50, tp, tp + 50, tp + 100, tp + 150, td[-1]]:
-            if td[0] <= tt <= td[-1]:
+            if td[0] <= tt <= td[-1] and all(abs(tt - d) > 2.5 for d in drawn):   # the last time can coincide with a fixed one
+                drawn.append(tt)
                 n = int(np.argmin(np.abs(td - tt)))
                 sc = dmde_scale(D['dE'][keep][n]) if 'dE' in D else dmde_scale(0.677 / 16.4 ** 2)   # R-310: into tde_star.DE
                 ax[0].step(edges[:-1] * sc, hn[n] / (0.1 * sc), where='post', label=f't-t_p={td[n] - tp:.0f}')

@@ -94,6 +94,11 @@ class MeshRefinement {
   DualArray1D<AMRBufferData> sendbuf, recvbuf; // send/recv buffer metadata
   MPI_Request *send_req, *recv_req;
   DvceArray1D<Real> send_data, recv_data;      // send/recv device data
+  // c347 (regrid-hang test): ATHENAK_AMR_HOST_STAGE=1 stages the AMR redistribution
+  // messages through host memory (MPI never sees a device pointer on this path)
+  bool amr_host_stage = false;
+  HostArray1D<Real> send_hdata, recv_hdata;
+  int nsend_used = 0, nrecv_used = 0;
 #endif
 
   // functions

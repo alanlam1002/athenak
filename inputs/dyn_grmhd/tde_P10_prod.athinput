@@ -201,6 +201,7 @@ dexcise     = 1.0e-24   # = <mhd> dfloor
 texcise     = 1.0e-22   # = <mhd> tfloor
 
 <mhd>
+dual_energy_excision_guard = true   # 2026-12-08 (user: "the excision guard in all decks"; K-020, C-317): keep the excision reset of dense gas (c354: bitwise on P18)
 atm_ceiling = true               # R-270/R-271 (user 2026-11-22; tests C-253..C-255): cells with rho < 100 dfloor
 atm_ceiling_factor = 100.0       #   (absolute band) reset to a cold atmosphere at grid rest; D kept bitwise; ATMCEIL ledger
 atm_ceiling_K = 1.2346626297e-2  #   P = max(P(rho, tfloor), K rho^Gamma), K = the star's adiabat K0 (B.1)

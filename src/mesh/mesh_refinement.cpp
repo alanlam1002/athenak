@@ -13,6 +13,7 @@
 //! called in main() *after* physics modules are added
 
 #include <cstdint>   // int32_t
+#include <cstdlib>
 #include <iostream>
 #include <cmath>     // abs
 #include <algorithm> // sort
@@ -133,6 +134,18 @@ MeshRefinement::MeshRefinement(Mesh *pm, ParameterInput *pin) :
   int ndata = nmb*(ncc_tosend + nfc_tosend)*ncells;
   Kokkos::realloc(recv_data, ndata);
   Kokkos::realloc(send_data, ndata);
+  {
+    const char *hs = std::getenv("ATHENAK_AMR_HOST_STAGE");
+    amr_host_stage = (hs != nullptr) && (hs[0] == '1');
+    if (amr_host_stage) {
+      Kokkos::realloc(send_hdata, ndata);
+      Kokkos::realloc(recv_hdata, ndata);
+      if (global_variable::my_rank == 0) {
+        std::cout << "c347: ATHENAK_AMR_HOST_STAGE=1: AMR redistribution staged through host"
+                  << " memory (" << ndata << " Reals per buffer)" << std::endl;
+      }
+    }
+  }
 #endif
 }
 

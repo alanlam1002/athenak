@@ -32,6 +32,7 @@ import tde_dmde as T   # noqa: E402
 
 GAM = 5.0 / 3.0
 K0 = 1.2346626297e-2
+RHOC = 3.24e-4   # B.1 central density (K-036's density bands)
 MSTAR = 7.47e-5
 MBH = 1.0
 EDGES = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.25, 1.5, 2.0, 3.0])
@@ -40,7 +41,15 @@ S30 = np.sin(np.radians(30.0))
 
 def one(arg):
     lab, fn, tp = arg
-    c = T.cells(fn, rcut=3.0)
+    return analyze(T.cells(fn, rcut=3.0), lab, tp)
+
+
+def analyze(c, lab, tp, rp=None):
+    """the B row and the spin profile from a cell dict (tde_dmde.cells fields: x y z rho P vx vy vz betax..z
+    alpha dM xbh xdot t; tde_spin_dumps.py builds the same from a prim_3d dump). R-304 P5 additions (appended
+    columns): I_rem = sum_bound dM R_perp^2 about the spin axis, R90 (the radius holding 90% of the bound mass),
+    J_breakup = I_rem (M_rem/R90^3)^(1/2) and J_rem/J_breakup; Omega_p (the pericentre's orbital angular velocity,
+    dphi/dt = L (1 - 2/r_p)/r_p^2 on the E = 1 Schwarzschild geodesic, areal r_p) when rp is given."""
     Mb, xc, _, sel = RM.bound_mass(c)
     X = np.stack([c['x'], c['y'], c['z']])
     v = np.stack([c['vx'], c['vy'], c['vz']])
@@ -78,6 +87,23 @@ def one(arg):
                K_Hill=np.average(k[r < rH], weights=dM[r < rH]) if (r < rH).any() else np.nan,
                J_rem=float(np.linalg.norm(J)) / MSTAR, e_tilt_deg=float(np.degrees(np.arccos(abs(e[2])))),
                Vc=float(np.linalg.norm(Vc)), Omega_orb=om_orb)
+    # R-304 P5: break-up reference of the bound set
+    rs = np.sort(r[sel]); ws = dM[sel][np.argsort(r[sel])]
+    cw = np.cumsum(ws)
+    R90 = float(rs[np.searchsorted(cw, 0.9 * cw[-1])]) if len(rs) else np.nan
+    Rp2 = np.maximum(r**2 - z**2, 0.0)
+    I_rem = float((dM[sel] * Rp2[sel]).sum())
+    Jb = I_rem * np.sqrt(Mb / R90**3) if R90 > 0 else np.nan
+    row.update(I_rem=I_rem / MSTAR, R90=R90, J_breakup=Jb / MSTAR, J_over_breakup=float(np.linalg.norm(J)) / Jb)
+    # K-036 (spin session): the bound set's mean K/K0 - 1 is dominated by < 0.4% of its mass at rho < 1e-3 rho_c (the
+    # star's resolution-dependent envelope); quote the heating over rho >= 1e-3 rho_c (and 0.1 rho_c) instead
+    for f, nm in ((1e-3, 'K_rem_rho1e-3'), (0.1, 'K_rem_rho0.1')):
+        dd = sel & (c['rho'] >= f * RHOC)
+        row[nm] = float(np.average(k[dd], weights=dM[dd])) if dd.any() else np.nan
+    om_p = np.nan
+    if rp is not None:
+        om_p = np.sqrt(2.0 * rp**2 / (rp - 2.0)) * (1.0 - 2.0 / rp) / rp**2
+        row.update(Omega_p=om_p, Omega_rem_over_p=float(np.linalg.norm(J)) / I_rem / om_p if I_rem > 0 else np.nan)
     print(row, flush=True)
     prof = []
     for a, b in zip(EDGES[:-1], EDGES[1:]):
@@ -93,6 +119,7 @@ def one(arg):
                          m_enc=dM[r < rout].sum() / MSTAR, Omega_sh=om, Omega_eq=oe, Omega_K=ok,
                          sh_over_K=om / ok, eq_over_K=oe / ok, Omega_orb=om_orb,
                          rot_sh_over_K=(om - om_orb) / ok, rot_eq_over_K=(oe - om_orb) / ok,
+                         sh_over_p=om / om_p if rp is not None else np.nan,
                          bound_frac=dM[s & sel].sum() / dM[s].sum(),
                          K_mean=np.average(k[s], weights=dM[s])))
     return row, prof

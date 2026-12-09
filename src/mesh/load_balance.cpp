@@ -295,11 +295,12 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
           int ox3 = ((lloc.lx3 & 1) == 1);
           int vs = recvbuf.h_view(rb_idx).offset;
           int ve = vs + recvbuf.h_view(rb_idx).cnt;
-          auto pdata = Kokkos::subview(recv_data, std::make_pair(vs,ve));
+          Real *pdp = amr_host_stage ? (recv_hdata.data() + vs) : Kokkos::subview(recv_data, std::make_pair(vs,ve)).data();
+          (void)ve;
           // create tag using local ID of *receiving* MeshBlock, post receive
           int tag = CreateAMR_MPI_Tag(newm-nmbs, ox1, ox2, ox3);
           // post non-blocking receive
-          int ierr = MPI_Irecv(pdata.data(), recvbuf.h_view(rb_idx).cnt,
+          int ierr = MPI_Irecv(pdp, recvbuf.h_view(rb_idx).cnt,
                      MPI_ATHENA_REAL, pmy_mesh->rank_eachmb[oldm+l], tag, amr_comm,
                      &(recv_req[rb_idx]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -310,11 +311,12 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
       if (pmy_mesh->rank_eachmb[oldm] != global_variable::my_rank) {
         int vs = recvbuf.h_view(rb_idx).offset;
         int ve = vs + recvbuf.h_view(rb_idx).cnt;
-        auto pdata = Kokkos::subview(recv_data, std::make_pair(vs,ve));
+        Real *pdp = amr_host_stage ? (recv_hdata.data() + vs) : Kokkos::subview(recv_data, std::make_pair(vs,ve)).data();
+          (void)ve;
         // create tag using local ID of *receiving* MeshBlock, post receive
         int tag = CreateAMR_MPI_Tag(newm-nmbs, 0, 0, 0);
         // post non-blocking receive
-        int ierr = MPI_Irecv(pdata.data(), recvbuf.h_view(rb_idx).cnt, MPI_ATHENA_REAL,
+        int ierr = MPI_Irecv(pdp, recvbuf.h_view(rb_idx).cnt, MPI_ATHENA_REAL,
                    pmy_mesh->rank_eachmb[oldm], tag, amr_comm,
                    &(recv_req[rb_idx]));
         if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -326,11 +328,12 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
           (pmy_mesh->rank_eachmb[oldm] != global_variable::my_rank)) {
         int vs = recvbuf.h_view(rb_idx).offset;
         int ve = vs + recvbuf.h_view(rb_idx).cnt;
-        auto pdata = Kokkos::subview(recv_data, std::make_pair(vs,ve));
+        Real *pdp = amr_host_stage ? (recv_hdata.data() + vs) : Kokkos::subview(recv_data, std::make_pair(vs,ve)).data();
+          (void)ve;
         // create tag using local ID of *receiving* MeshBlock, post receive
         int tag = CreateAMR_MPI_Tag(newm-nmbs, 0, 0, 0);
         // post non-blocking receive
-        int ierr = MPI_Irecv(pdata.data(), recvbuf.h_view(rb_idx).cnt, MPI_ATHENA_REAL,
+        int ierr = MPI_Irecv(pdp, recvbuf.h_view(rb_idx).cnt, MPI_ATHENA_REAL,
                    pmy_mesh->rank_eachmb[oldm], tag, amr_comm,
                    &(recv_req[rb_idx]));
         if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -339,6 +342,7 @@ void MeshRefinement::InitRecvAMR(int nleaf) {
     }
   }
 
+  nrecv_used = recvbuf.h_view(nmb_recv-1).offset + recvbuf.h_view(nmb_recv-1).cnt;
   // Quit if MPI error detected
   if (!(no_errors)) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -581,6 +585,13 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
   // loop over old MBs on this rank, send data using MPI non-blocking sends
   // Send requests will only be accessed on host, so no need to sync after this step.
   Kokkos::fence();
+  if (amr_host_stage) {   // c347: device -> host copy of the packed range before any Isend
+    nsend_used = sendbuf.h_view(nmb_send-1).offset + sendbuf.h_view(nmb_send-1).cnt;
+    auto dsrc = Kokkos::subview(send_data, std::make_pair(0, nsend_used));
+    auto hdst = Kokkos::subview(send_hdata, std::make_pair(0, nsend_used));
+    Kokkos::deep_copy(hdst, dsrc);
+    Kokkos::fence();
+  }
   bool no_errors=true;
   sb_idx = 0;     // send buffer index
   for (int oldm=ombs; oldm<=ombe; oldm++) {
@@ -594,12 +605,13 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
             (new_rank_eachmb[newm + l] != global_variable::my_rank)) {
           int vs = sendbuf.h_view(sb_idx).offset;
           int ve = vs + sendbuf.h_view(sb_idx).cnt;
-          auto pdata = Kokkos::subview(send_data, std::make_pair(vs,ve));
+          Real *pdp = amr_host_stage ? (send_hdata.data() + vs) : Kokkos::subview(send_data, std::make_pair(vs,ve)).data();
+          (void)ve;
           // create tag using local ID of *receiving* MeshBlock
           int lid = (newm + l) - new_gids_eachrank[new_rank_eachmb[newm+l]];
           int tag = CreateAMR_MPI_Tag(lid, 0, 0, 0);
           // post non-blocking send
-          int ierr = MPI_Isend(pdata.data(), sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
+          int ierr = MPI_Isend(pdp, sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
                      new_rank_eachmb[newm+l], tag, amr_comm,
                      &(send_req[sb_idx]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -611,12 +623,13 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
         if (new_rank_eachmb[newm] != global_variable::my_rank) {
           int vs = sendbuf.h_view(sb_idx).offset;
           int ve = vs + sendbuf.h_view(sb_idx).cnt;
-          auto pdata = Kokkos::subview(send_data, std::make_pair(vs,ve));
+          Real *pdp = amr_host_stage ? (send_hdata.data() + vs) : Kokkos::subview(send_data, std::make_pair(vs,ve)).data();
+          (void)ve;
           // create tag using local ID of *receiving* MeshBlock
           int lid = newm - new_gids_eachrank[new_rank_eachmb[newm]];
           int tag = CreateAMR_MPI_Tag(lid, 0, 0, 0);
           // post non-blocking send
-          int ierr = MPI_Isend(pdata.data(), sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
+          int ierr = MPI_Isend(pdp, sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
                      new_rank_eachmb[newm], tag, amr_comm,
                      &(send_req[sb_idx]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -628,7 +641,8 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
             (new_rank_eachmb[newm] != global_variable::my_rank)) {
           int vs = sendbuf.h_view(sb_idx).offset;
           int ve = vs + sendbuf.h_view(sb_idx).cnt;
-          auto pdata = Kokkos::subview(send_data, std::make_pair(vs,ve));
+          Real *pdp = amr_host_stage ? (send_hdata.data() + vs) : Kokkos::subview(send_data, std::make_pair(vs,ve)).data();
+          (void)ve;
           // create tag using local ID of *receiving* MeshBlock
           int ox1 = ((old_lloc.lx1 & 1) == 1);
           int ox2 = ((old_lloc.lx2 & 1) == 1);
@@ -636,7 +650,7 @@ void MeshRefinement::PackAndSendAMR(int nleaf) {
           int lid = newm - new_gids_eachrank[new_rank_eachmb[newm]];
           int tag = CreateAMR_MPI_Tag(lid, ox1, ox2, ox3);
           // post non-blocking send
-          int ierr = MPI_Isend(pdata.data(), sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
+          int ierr = MPI_Isend(pdp, sendbuf.h_view(sb_idx).cnt, MPI_ATHENA_REAL,
                      new_rank_eachmb[newm], tag, amr_comm,
                      &(send_req[sb_idx]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
@@ -839,6 +853,12 @@ void MeshRefinement::ClearRecvAndUnpackAMR() {
     std::exit(EXIT_FAILURE);
   }
   delete [] recv_req;
+  if (amr_host_stage) {   // c347: host -> device copy of the received range before unpacking
+    auto hsrc = Kokkos::subview(recv_hdata, std::make_pair(0, nrecv_used));
+    auto ddst = Kokkos::subview(recv_data, std::make_pair(0, nrecv_used));
+    Kokkos::deep_copy(ddst, hsrc);
+    Kokkos::fence();
+  }
 
   // Unpack data
   hydro::Hydro* phydro = pmy_mesh->pmb_pack->phydro;

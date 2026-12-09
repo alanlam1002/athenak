@@ -185,7 +185,9 @@ def main():
         cx, cy = M['H_DX_x'] / M['H_M'], M['H_DX_y'] / M['H_M']
         ax[0].plot(cx, cy); ax[0].plot(0, 0, 'ko'); ax[0].set_aspect('equal'); ax[0].set_title('centroid about the hole (H frame)')
         ax[1].plot(t, M['H_J_S_z'], label='J_z (S)'); ax[1].plot(t, M['H_L_D_z'], label='L_z (D v)'); ax[1].legend(fontsize=8); ax[1].set_title('angular momentum about the hole')
-        ax[2].plot(t, M['L_Jspin_D_z'], label='J_spin (D)'); ax[2].plot(t, M['L_Jspin_S_z'], label='J_spin (S)'); ax[2].legend(fontsize=8); ax[2].set_title('local region (2 M) spin')
+        ax[2].plot(t, M['L_Jspin_D_z'], label='J_spin (D)'); ax[2].plot(t, M['L_Jspin_S_z'], label='J_spin (S)')
+        if 'L_Jspin_Sc_z' in M:
+            ax[2].plot(t, M['L_Jspin_Sc_z'], ls='--', label='J_spin (S, bulk u removed)'); ax[2].legend(fontsize=8); ax[2].set_title('local region (2 M) spin')
         ax[3].plot(t, np.abs(M['L_corr_DY_x']) + 1e-40); ax[3].set_yscale('log'); ax[3].set_title('|residual first moment| (precision)')
         xl(ax[1:]); save(fig, 'moments')
     # ---- ham

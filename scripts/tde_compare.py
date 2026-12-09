@@ -130,7 +130,11 @@ def main():
         for q in ax:
             q.plot(T['time'] - r['tp'], T['rho_max']/a.rhoc, color=col[n], ls=ls[n], lw=1.3, label=lab)
     ax[0].set_yscale('log'); ax[0].set_ylim(1e-3, 3)
-    ax[1].set_xlim(-60, 200); ax[1].set_ylim(0, 1.9)
+    ym = 1.9
+    for ln in ax[1].get_lines():
+        xd, yd = ln.get_data(); w = (np.asarray(xd) >= -60) & (np.asarray(xd) <= 200)
+        if w.any(): ym = max(ym, 1.05*float(np.nanmax(np.asarray(yd)[w])))
+    ax[1].set_xlim(-60, 200); ax[1].set_ylim(0, ym)
     for q in ax:
         q.axvline(0, color='k', lw=0.6); q.grid(alpha=.3); q.set_xlabel(r'$t - t_p$ [M]'); q.set_ylabel(r'$\rho_{max}/\rho_{c,0}$')
     ax[0].legend(fontsize=7); ax[0].set_title('maximum density, whole run (log)'); ax[1].set_title('around pericentre (linear)')
@@ -145,7 +149,11 @@ def main():
             continue
         q.plot(T['time'] - r['tp'], T['rho_max']/a.rhoc, color=col[n], ls=ls[n], lw=1.5,
                label=f"{n} (r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})")
-    q.set_xlim(-60, 200); q.set_ylim(0, 1.9); q.axvline(0, color='k', lw=0.6); q.grid(alpha=.3)
+    ymax = 1.9
+    for ln in q.get_lines():
+        xd, yd = ln.get_data(); w = (np.asarray(xd) >= -60) & (np.asarray(xd) <= 200)
+        if w.any(): ymax = max(ymax, 1.05*float(np.nanmax(np.asarray(yd)[w])))
+    q.set_xlim(-60, 200); q.set_ylim(0, ymax); q.axvline(0, color='k', lw=0.6); q.grid(alpha=.3)
     q.set_xlabel(r'$t - t_p$ [M]'); q.set_ylabel(r'$\rho_{max}/\rho_{c,0}$'); q.legend(fontsize=8)
     q.set_title('maximum density around pericentre (in-run tde_tier1)')
     fig.tight_layout(); fig.savefig(f'{a.out}/rhomax_peri.png', dpi=110); plt.close(fig)

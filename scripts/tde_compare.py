@@ -5,6 +5,7 @@ tde_analysis.py (RUNS) that have .red outputs. Read-only on the runs.
   dmde_all.png    (1/M) dM/d(E/dE) of every model at t - t_p = +50, +150 and the model's last time (one panel each);
   dmde_row.png / dmde_col.png  one panel per model in a row / a column, each at t - t_p = -50, 0, +50, +150 and the last time;
                   dE = R*/r_t^2 of the TOV star (tde_star.DE; in-run rows converted with their own dE column, R-310), M = the histogram's own mass (r_BH >= red_hist_rcut).
+  jspin_D.png     J_spin,z (D form) of the 2 M local region and of the rho > 0.1 rho_max core, every model.
   rhomax_all.png  rho_max/rho_c0 against t - t_p for every model (log and linear panels); rhomax_peri.png the linear one alone.
 
     tde_compare.py OUTDIR [--runs a,b,...] [--rhoc 3.24e-4]
@@ -157,6 +158,23 @@ def main():
     q.set_xlabel(r'$t - t_p$ [M]'); q.set_ylabel(r'$\rho_{max}/\rho_{c,0}$'); q.legend(fontsize=8)
     q.set_title('maximum density around pericentre (in-run tde_tier1)')
     fig.tight_layout(); fig.savefig(f'{a.out}/rhomax_peri.png', dpi=110); plt.close(fig)
+    # J_spin (D form) about the region's own centroid, z = the orbit normal: the 2 M local region (tde_moments L) and the
+    # remnant core rho > 0.1 rho_max within 4 M (tde_spin_core), each against t - t_p
+    fig, ax = plt.subplots(1, 2, figsize=(16, 5.4), sharey=True)
+    for q, (var, key, ttl) in zip(ax, [('tde_moments', 'L_Jspin_D_z', 'local region |x - x_m| < 2 M (tde_moments)'),
+                                       ('tde_spin_core', 'rho1e-1_Jspin_D_z', r'core: $\rho > 0.1\,\rho_{max}$ within 4 M (tde_spin_core)')]):
+        for n in names:
+            r = RUNS[n]; R = load_red(r['segs'].split(','), var)
+            if R is None or key not in R:
+                continue
+            ok = np.isfinite(R[key])
+            q.plot(R['time'][ok] - r['tp'], R[key][ok], color=col[n], ls=ls[n], lw=1.4,
+                   label=f"{n} (r_p {r['rp']:g}, beta {RT/r['rp']:.2f}, dx {r['dx']})")
+        q.set_yscale('log'); q.set_ylim(1e-11, None); q.axvline(0, color='k', lw=0.6); q.grid(alpha=.3)   # J > 0 except t = 0 round-off
+        q.set_xlabel(r'$t - t_p$ [M]'); q.set_title(ttl, fontsize=10)
+    ax[0].set_ylabel(r'$J_{spin,z}$ (D form: $\sum (x-c)\times D\,(v-v_c)\,dV$) [M$^2$]'); ax[0].legend(fontsize=8)
+    fig.suptitle('spin angular momentum of the remnant region (in-run, D form)')
+    fig.tight_layout(); fig.savefig(f'{a.out}/jspin_D.png', dpi=100); plt.close(fig)
     print('models:', ', '.join(names)); print('->', f'{a.out}/dmde_all.png', f'{a.out}/dmde_row.png', f'{a.out}/dmde_col.png', f'{a.out}/rhomax_all.png', f'{a.out}/rhomax_peri.png')
 
 

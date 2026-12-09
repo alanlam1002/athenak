@@ -843,6 +843,41 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConvertInternalEnergyToPressure(int is,
 //----------------------------------------------------------------------------------------
 //! \fn  TaskStatus DynGRMHD::ADMMatterSource_(Driver *pdrive, int stage) {
 //  \brief
+
+#include <cstdio>
+// KSDBG: dump cells (incl. ghosts) in a small box, for ghost-vs-owner comparison
+static void KsDbgDump(MeshBlockPack *pp, const char *tag, int stage, DvceArray5D<Real> &tmp) {
+  if (pp->pmesh->ncycle > 0) return;
+  static FILE *f = nullptr;
+  if (f == nullptr) f = std::fopen("ksdbg.txt", "w");
+  auto &indcs = pp->pmesh->mb_indcs;
+  int ng = indcs.ng, is = indcs.is, js = indcs.js, ks = indcs.ks;
+  int n1 = indcs.nx1 + 2*ng, n2 = indcs.nx2 + 2*ng, n3 = indcs.nx3 + 2*ng;
+  auto u = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->pmhd->u0);
+  auto w = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->pmhd->w0);
+  auto ua = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->padm->u_adm);
+  auto ef = Kokkos::create_mirror_view_and_copy(HostMemSpace(), pp->pcoord->excision_floor);
+  auto &sz = pp->pmb->mb_size;
+  int nv = u.extent_int(1), nw = w.extent_int(1);
+  for (int m = 0; m < pp->nmb_thispack; ++m) {
+    int lev = pp->pmb->mb_lev.h_view(m);
+    int gid = pp->pmb->mb_gid.h_view(m);
+    for (int k = 0; k < n3; ++k) for (int j = 0; j < n2; ++j) for (int i = 0; i < n1; ++i) {
+      Real x = CellCenterX(i-is, indcs.nx1, sz.h_view(m).x1min, sz.h_view(m).x1max);
+      Real y = CellCenterX(j-js, indcs.nx2, sz.h_view(m).x2min, sz.h_view(m).x2max);
+      Real z = CellCenterX(k-ks, indcs.nx3, sz.h_view(m).x3min, sz.h_view(m).x3max);
+      if (std::fabs(x) > 5.0 || std::fabs(y) > 0.4 || std::fabs(z) > 0.4) continue;
+      bool gh = (i < is || i > indcs.ie || j < js || j > indcs.je || k < ks || k > indcs.ke);
+      std::fprintf(f, "%s %d %d %d %d %d %d %d %.17g %.17g %.17g", tag, stage, gid, lev,
+                   gh ? 1 : 0, i, j, k, x, y, z);
+      for (int n = 0; n < nv; ++n) std::fprintf(f, " %a", u(m,n,k,j,i));
+      for (int n = 0; n < nw; ++n) std::fprintf(f, " %a", w(m,n,k,j,i));
+      for (int n = 0; n < ua.extent_int(1); ++n) std::fprintf(f, " %a", ua(m,n,k,j,i));
+      std::fprintf(f, " %d\n", ef(m,k,j,i) ? 1 : 0);
+    }
+  }
+  std::fflush(f);
+}
 template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int stage) {
   if (fixed_evolution) {
@@ -860,8 +895,10 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ConToPrim(Driver *pdrive, int sta
   eos.MetricProbe(0, stage);   // R-072 item 1 (debug; off unless the probe is set)
   eos.MassLedgerPre(stage);
   if (pmclose != nullptr) pmclose->StagePre(stage);
+  KsDbgDump(pmy_pack, "PRE", stage, pmy_pack->pmhd->u0);
   eos.ConsToPrim(pmy_pack->pmhd->u0, pmy_pack->pmhd->b0, pmy_pack->pmhd->bcc0,
                  pmy_pack->pmhd->w0, temperature, 0, n1m1, 0, n2m1, 0, n3m1, false);
+  KsDbgDump(pmy_pack, "POST", stage, pmy_pack->pmhd->u0);
   eos.DrainZone(stage, pdrive->nexp_stages, pdrive->gam0, pmy_pack->pmesh->time,
                 pmy_pack->pmesh->ncycle);
   eos.ShockCounters(stage, pdrive->nexp_stages, pmy_pack->pmesh->ncycle);   // R-112 item 1

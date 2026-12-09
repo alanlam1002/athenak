@@ -32,22 +32,29 @@ from tde_star import dmde_scale  # noqa: E402  (R-310)
 
 
 def load_red(dirs, var):
-    lab, rows = None, []
+    """all rows of <var>.red over the segment dirs; each '#  [1]=' header line starts a block with its own columns (a binary
+    swap can add columns mid-file, e.g. wip/mass-budget); a column absent from a block is NaN there. Later rows win on
+    duplicate times."""
+    order, rows = [], []          # rows: (time, dict)
+    lab = None
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, f'*.{var}.red'))):
             for l in open(f):
                 if l.startswith('#  [1]'):
                     lab = [m.group(1) for m in re.finditer(r'\[\d+\]=(\S+)', l)]
+                    for k in lab:
+                        if k not in order:
+                            order.append(k)
                 elif not l.startswith('#') and l.strip():
                     v = l.split()
                     if lab and len(v) == len(lab):
-                        rows.append([float(x) for x in v])
+                        rows.append(dict(zip(lab, (float(x) for x in v))))
     if not rows:
         return None
-    A = np.array(rows)
+    A = np.array([[r.get(k, np.nan) for k in order] for r in rows])
     _, i = np.unique(A[::-1, 0], return_index=True)
     A = A[::-1][i]
-    return {k: A[:, j] for j, k in enumerate(lab)}
+    return {k: A[:, j] for j, k in enumerate(order)}
 
 
 def at(R, key, t):

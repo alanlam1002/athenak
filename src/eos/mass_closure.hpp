@@ -223,6 +223,14 @@ class MassClosure {
   void StagePost(int stage, int ns, const Real *gam0, const Real *gam1, const Real *beta,
                  Real dt, const DvceArray4D<Real> &d0, const DvceArray4D<Real> &cls,
                  const DvceArray4D<Real> &c2p, int cycle, Real time);
+  // tde_tier1 (R-307(b), R-308 item 3; read-only, host values): the run's cumulative item n
+  // (restarts included through the parameter copy), the grid mass after the last C2P /
+  // regrid / unmask, and M* (the grid mass at the run's start unless mass_closure_mstar is
+  // set). Rank-consistent (exact global sums). Meaningful only when On().
+  bool On() const { return on; }
+  Real CumItem(int n) const { return cum[n].Val(); }
+  Real MLastEnd() const { return m_last_end.Val(); }
+  Real MStar() const { return mstar; }
   // exact before/after mass around a change outside the stages (F1 unmask, regrid path)
   void MarkBefore();
   void MarkAfter(int item);

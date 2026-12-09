@@ -55,6 +55,7 @@
 
 #include "utils/fix_reduce.hpp"
 #include "utils/finite_diff.hpp"
+#include "eos/mass_closure.hpp"
 
 namespace {
 
@@ -444,7 +445,7 @@ void TDEMoments(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
 //------------------------------------------------------------------------------------------
 // tde_tier1 (R-298 Tier 1)
 constexpr int kT1Bins = 5;            // rho/rho_c0 >= 1e-3, 1e-2, 0.1, 1, 2
-constexpr int kT1 = 2*kT1Bins + 13;   // the sums
+constexpr int kT1 = 2*kT1Bins + 15;   // the sums (+ R-309 item 5: E_orb_bound, E_th)
 
 void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   MeshBlockPack *pmbp = pm->pmb_pack;
@@ -498,6 +499,10 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     t[n++] = (r1 > 0.0 && c.r >= r1 - hdr && c.r < r1 + hdr) ? -dm*vr : 0.0;
     t[n++] = (r2 > 0.0 && c.r >= r2 - hdr && c.r < r2 + hdr) ? -dm*vr : 0.0;
     t[n++] = (c.r < rmas) ? dm : 0.0;
+    // R-309 item 5 (A8): the bound debris' orbital energy sum dm E over E < 0, and the
+    // thermal energy sum dm eps, eps = P/((Gamma - 1) rho) (ideal gas), of the included gas
+    t[n++] = (c.E < 0.0) ? dm*c.E : 0.0;
+    t[n++] = dm*c.P/((A.gam - 1.0)*c.rho);
   }, s, &ovf);
   for (int q = 2*kT1Bins + 10; q < 2*kT1Bins + 12; ++q) s[q] /= tde_red.flux_dr;
   // labels and values
@@ -515,10 +520,38 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     L.push_back(std::string("Kmw_rho_ge_") + bn[b]);
     V.push_back(s[2*b] > 0.0 ? s[2*b + 1]/s[2*b] : 0.0);
   }
-  const char *nm[13] = {"M", "M_excl", "E_Killing", "L_z", "P_x", "P_y", "P_z",
+  const char *nm[15] = {"M", "M_excl", "E_Killing", "L_z", "P_x", "P_y", "P_z",
                         "M_bound_E", "M_bound_EB", "M_L", "mdot_in_r1", "mdot_in_r2",
-                        "M_in_rm"};
-  for (int q = 0; q < 13; ++q) { L.push_back(nm[q]); V.push_back(s[2*kT1Bins + q]); }
+                        "M_in_rm", "E_orb_bound", "E_th"};
+  for (int q = 0; q < 15; ++q) { L.push_back(nm[q]); V.push_back(s[2*kT1Bins + q]); }
+  // R-309 item 5: E_th_debris = the thermal energy outside 3 r_H of the remnant (x_m, the
+  // rho_max cell), r_H = |x_m - x_BH| (M_rem/(3 M_BH))^(1/3), M_rem = M(rho >= 0.1 rho_c0)
+  // (this row's column); no remnant (rho_max < 0.1 rho_c0, or no hole): all of E_th.
+  {
+    Real mbh = 1.0;
+    if (pmbp->pcfc != nullptr) mbh = pmbp->pcfc->puncture_mass_;
+    Real dbh2 = 0.0;
+    for (int a = 0; a < 3; ++a) dbh2 += (cm[a] - A.xb[a])*(cm[a] - A.xb[a]);
+    const Real mrem = s[2*2];
+    const bool rem = (rmax >= 0.1*rc) && mrem > 0.0 && mbh > 0.0;
+    const Real rh = rem ? std::sqrt(dbh2)*std::cbrt(mrem/(3.0*mbh)) : 0.0;
+    Real ed = s[2*kT1Bins + 14];
+    if (rem) {
+      const Real r3h2 = 9.0*rh*rh;
+      Real e1[1];
+      fixred::FixSum<1>(pmbp, KOKKOS_LAMBDA(int m, int k, int j, int i, Real *t) {
+        t[0] = 0.0;
+        TDECell c; A.Get(m, k, j, i, c);
+        if (!c.ok) return;
+        Real d2 = 0.0;
+        for (int a = 0; a < 3; ++a) d2 += (c.x[a] - xm[a])*(c.x[a] - xm[a]);
+        if (d2 >= r3h2) t[0] = c.D*c.dV*c.P/((A.gam - 1.0)*c.rho);
+      }, e1);
+      ed = e1[0];
+    }
+    L.push_back("r_H"); V.push_back(rh);
+    L.push_back("E_th_debris"); V.push_back(ed);
+  }
   // bookkeeping already reduced over ranks elsewhere (rank-consistent scalars). The _seg
   // columns are running totals of THIS run segment (not in the restart: they restart from
   // 0, c331 D6), so a series sums each segment's last value; M_BH is restored.
@@ -532,6 +565,36 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
       V.push_back(pmbp->pcfc->accreted_mom_[a]);
     }
     L.push_back("M_BH"); V.push_back(pmbp->pcfc->puncture_mass_);
+  }
+  // R-307(b) / R-308 item 3: the rest-mass budget from <mhd> mass_closure (eos/mass_closure.hpp;
+  // MCLOSE_RUN's items as running totals of the whole run, restarts included). Signs: the
+  // M_acc_rest / M_out_bdry columns are mass REMOVED (>= 0 normally), the others are signed
+  // additions to the grid. M_grid = M0 - M_acc_rest - M_out_bdry + M_floor_add + M_zone_net
+  // + M_regrid + M_other_c2p + M_close_res: the residual is round-off (plus any item the
+  // closure books outside these, e.g. a restart without the parameter copy). M_grid itself is
+  // the closure's exact grid mass, which must equal M + M_excl above (a warning if not).
+  mclose::MassClosure *mc = (pmbp->pdyngr != nullptr) ? pmbp->pdyngr->pmclose : nullptr;
+  if (mc != nullptr && mc->On()) {
+    auto ci = [mc](int n) { return mc->CumItem(n); };
+    const Real acc_lapse = -(ci(mclose::iExc0) + ci(mclose::iExc1) + ci(mclose::iExc2)
+                             + ci(mclose::iExc3) + ci(mclose::iExc4));
+    const Real acc_rf = -ci(mclose::iRf);
+    const Real outb = -ci(mclose::iOut);
+    const Real fadd = ci(mclose::iFloorStage) + ci(mclose::iFloorInit);
+    const Real zone = ci(mclose::iZoneRem) + ci(mclose::iZoneAdd) + ci(mclose::iUnmask);
+    const Real rgd = ci(mclose::iRegrid);
+    const Real oth = ci(mclose::iCrec) + ci(mclose::iUpdate) + ci(mclose::iRkCoef)
+                     + ci(mclose::iRestart) + ci(mclose::iOther);
+    const Real m0 = mc->MStar(), mg = mc->MLastEnd();
+    const Real res = mg - (m0 - (acc_lapse + acc_rf) - outb + fadd + zone + rgd + oth);
+    const char *bl[12] = {"M0", "M_grid", "M_acc_rest", "M_acc_rest_lapse", "M_acc_rest_rf",
+                          "M_out_bdry", "M_floor_add", "M_zone_net", "M_regrid",
+                          "M_other_c2p", "M_close_res", "M_flux_into_mask"};
+    const Real bv[12] = {m0, mg, acc_lapse + acc_rf, acc_lapse, acc_rf, outb, fadd, zone, rgd,
+                         oth, res, ci(mclose::iFexc)};
+    for (int q = 0; q < 12; ++q) { L.push_back(bl[q]); V.push_back(bv[q]); }
+    RedCheckEq("tde_tier1", "M + M_excl != M_grid (mass_closure)",
+               s[2*kT1Bins] + s[2*kT1Bins + 1], mg, pm->time);
   }
   L.push_back("ovf"); V.push_back(static_cast<Real>(ovf));
 }
@@ -550,7 +613,28 @@ void TDETier1(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
 //   layout: hE 0..101, hEB 102..203, hEl 204 + 42-major (e*34 + l), hEc 1632 + (e*20 + c).
 constexpr int kH1 = 102, kHE = 42, kHL = 34, kHC = 20;
 constexpr int kHoffEB = kH1, kHoffEl = 2*kH1, kHoffEc = 2*kH1 + kHE*kHL;
-constexpr int kHtot = kHoffEc + kHE*kHC;
+// R-308 item 2: the captured cells' 1D hE and hEB, appended (hEcap, hEBcap; the columns
+// above keep their meaning, the sum over all included cells; fallback-eligible = hE - hEcap
+// at E < 0, escaping = hE - hEcap at E >= 0)
+constexpr int kHoffCap = kHoffEc + kHE*kHC, kHoffCapB = kHoffCap + kH1;
+constexpr int kHtot = kHoffCapB + kH1;
+
+//! R-308 item 2, Schwarzschild capture test (M = M_BH; e = -u_t = 1 + E; L = |X x u| the
+//! specific angular momentum about the hole; R = areal radius; urneg = moving inward). With
+//! V(R; L) = (1 - 2M/R)(1 + L^2/R^2), the barrier top at R_max = [L^2 - L sqrt(L^2 - 12 M^2)]/(2M)
+//! (L >= sqrt(12) M; the inner root): captured if (i) L < sqrt(12) M, or (ii) e^2 >= V_max and
+//! (e < 1 or inward), or (iii) R < R_max and e^2 < V_max (trapped inside the barrier).
+//! Checks: L = 4M gives R_max = 4M, V_max = 1, so e = 1 is captured iff L < 4M (inward).
+KOKKOS_INLINE_FUNCTION bool SchwCaptured(const Real e, const Real L, const Real R,
+                                         const bool urneg, const Real M) {
+  const Real l2 = L*L, lc2 = 12.0*M*M;
+  if (!(l2 >= lc2)) return true;
+  const Real rmx = (l2 - L*sqrt(l2 - lc2))/(2.0*M);
+  const Real vmx = (1.0 - 2.0*M/rmx)*(1.0 + l2/(rmx*rmx));
+  const Real e2 = e*e;
+  if (e2 >= vmx) return (e < 1.0) || urneg;
+  return R < rmx;
+}
 
 KOKKOS_INLINE_FUNCTION int BinE1(const Real x) {
   if (!(x == x)) return -1;
@@ -596,6 +680,8 @@ void DmdeLabels(std::vector<std::string> &L) {
   for (int e = 0; e < kHE; ++e) for (int c = 0; c < kHC; ++c) {
     L.push_back("hEc_e" + std::to_string(e) + "_c" + std::to_string(c));
   }
+  for (int b = 0; b < kH1; ++b) L.push_back("hEcap" + e1(b));
+  for (int b = 0; b < kH1; ++b) L.push_back("hEBcap" + e1(b));
 }
 
 void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
@@ -603,8 +689,10 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   const TDECellAccess A = TDEAccess(pm);
   const Real rcut = tde_red.hist_rcut, idE = 1.0/tde_red.hist_dE;
   std::vector<Real> h;
-  fixred::FixHist<4>(pmbp, kHtot, KOKKOS_LAMBDA(int m, int k, int j, int i, int *b, Real *w) {
-    for (int q = 0; q < 4; ++q) { b[q] = -1; w[q] = 0.0; }
+  Real mbh = 1.0;
+  if (pmbp->pcfc != nullptr) mbh = pmbp->pcfc->puncture_mass_;
+  fixred::FixHist<6>(pmbp, kHtot, KOKKOS_LAMBDA(int m, int k, int j, int i, int *b, Real *w) {
+    for (int q = 0; q < 6; ++q) { b[q] = -1; w[q] = 0.0; }
     TDECell c; A.Get(m, k, j, i, c);
     if (!c.ok || c.r < rcut) return;
     const Real dm = c.D*c.dV;
@@ -625,6 +713,16 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
       cb = cb < 0 ? 0 : (cb > 19 ? 19 : cb);
       b[3] = ec < 0 ? -1 : kHoffEc + ec*kHC + cb; w[3] = dm;
     }
+    // R-308 item 2: areal R = psi^2 r = sqrt(g_xx) r (conformally flat xCFC metric, the
+    // cell's own: the trumpet's areal radius plus the debris' small contribution); inward:
+    // the hole-frame X.v < 0
+    const Real rar = c.r*sqrt(A.g_dd(m, 0, 0, k, j, i));
+    const Real xv = c.X[0]*c.v[0] + c.X[1]*c.v[1] + c.X[2]*c.v[2];
+    if (SchwCaptured(1.0 + c.E, ll, rar, xv < 0.0, mbh)) {
+      const int b0 = BinE1(x);
+      b[4] = b0 < 0 ? -1 : kHoffCap + b0; w[4] = dm;
+      b[5] = bb < 0 ? -1 : kHoffCapB + bb; w[5] = dm;
+    }
   }, h);
   {  // R-302 3(b): the 1D E histogram's total against an exact FixSum of the same cells
     Real mref[1];
@@ -642,6 +740,7 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   L.clear(); V.clear();
   L.push_back("dE"); V.push_back(tde_red.hist_dE);
   L.push_back("rcut"); V.push_back(rcut);
+  L.push_back("M_BH_capture"); V.push_back(mbh);
   DmdeLabels(L);
   for (Real x : h) V.push_back(x);
 }

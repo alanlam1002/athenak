@@ -71,6 +71,8 @@ def main():
     for n in names:
         r = RUNS[n]; out = f'{CODE}/{n}'; os.makedirs(out, exist_ok=True)
         ent = dict(r, beta=RT / r['rp'])
+        if not a.anim:   # keep the last animation's record when only the dashboards are refreshed
+            ent.update({k: v for k, v in man.get(n, {}).items() if k.startswith('anim_')})
         if has_red(r['segs']) and not a.skip_dash:
             rc = run([PY, f'{HERE}/tde_red_dashboard.py', r['segs'], '--tp', str(r['tp']), '--label', n, '--out', out], f'{out}/dashboard.log')
             ent['dashboard_rc'] = rc

@@ -31,6 +31,10 @@
 
 TaskStatus MeshBoundaryValues::InitRecv(const int nvars) {
 #if MPI_PARALLEL_ENABLED
+  // The unpack kernels of the previous exchange read the rank-packed receive buffers
+  // asynchronously and nothing waits for them before the buffers are reposted below. Wait
+  // for queued device work so a message cannot land in a buffer an unpack still reads.
+  Kokkos::fence();
   if (rank_packed_bvals_nvars_ != nvars ||
       rank_packed_mesh_seq_ != pmy_pack->pmesh->GetAMRLoadBalanceUpdateSeq()) {
     BuildRankPackedVarMetadata(nvars);

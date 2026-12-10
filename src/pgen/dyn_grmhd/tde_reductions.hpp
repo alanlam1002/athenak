@@ -289,7 +289,7 @@ bool TDERhoMaxCell(MeshBlockPack *pmbp, const TDECellAccess &A, Real &rmax, Real
 //------------------------------------------------------------------------------------------
 // tde_moments (R-297)
 constexpr int kMomA = 7;     // pass A: the local region's centroid and mean velocity
-constexpr int kMomB = 137;   // pass B: every moment
+constexpr int kMomB = 141;   // pass B: every moment (+ L_Dh, L_DhY_: the user's J_spin (S) bulk removal, 2026-12-09)
 
 void MomentLabels(std::vector<std::string> &L) {
   const char *ax[3] = {"x", "y", "z"};
@@ -314,6 +314,7 @@ void MomentLabels(std::vector<std::string> &L) {
   L.push_back("L_M"); v3("L_corr_DY_"); v3("L_corr_Du_"); v3("L_P_S_");
   t6("L_I_"); t10("L_I3_"); t6("L_Id_D_"); t10("L_I3d_D_"); t9("L_Jq_D_");
   v3("L_Jspin_D_"); v3("L_Jspin_S_");
+  L.push_back("L_Dh"); v3("L_DhY_");
 }
 
 KOKKOS_INLINE_FUNCTION void Cross(const Real *a, const Real *b, Real *o) {
@@ -430,6 +431,8 @@ void TDEMoments(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     n = Curr(t, n, dm, Y, u);
     Cross(Y, Du, l); for (int a = 0; a < 3; ++a) t[n++] = l[a];
     Cross(Y, S, l); for (int a = 0; a < 3; ++a) t[n++] = l[a];
+    t[n++] = dm*c.h;                                   // sum D h
+    for (int a = 0; a < 3; ++a) t[n++] = dm*c.h*Y[a];  // sum D h (x - c)
   }, pb, &o2);
   MomentLabels(L);
   V.clear();
@@ -440,6 +443,23 @@ void TDEMoments(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
   for (int a = 0; a < 3; ++a) V.push_back(vc[a]);
   V.push_back(static_cast<Real>(ovf + o2));
   for (int n = 0; n < kMomB; ++n) V.push_back(pb[n]);
+  // J_spin (S) with the bulk covariant velocity removed (user 2026-12-09): Jspin_Sc = J_S - (sum D h (x - c)) x
+  // (sum S / sum D h) = sum (x - c) x D h (u - u_c), u_c the (D h)-weighted mean of u_i = S_i/(D h)
+  auto at = [&](const std::string &k) {
+    for (size_t q = 0; q < L.size(); ++q) if (L[q] == k) return V[q];
+    return static_cast<Real>(0.0);
+  };
+  const char *ax = "xyz";
+  Real js[3], dhy[3], ps[3], jsc[3];
+  for (int a = 0; a < 3; ++a) {
+    js[a] = at(std::string("L_Jspin_S_") + ax[a]); dhy[a] = at(std::string("L_DhY_") + ax[a]);
+    ps[a] = at(std::string("L_P_S_") + ax[a]);
+  }
+  const Real dh = at("L_Dh");
+  Real uc[3];
+  for (int a = 0; a < 3; ++a) uc[a] = dh > 0.0 ? ps[a]/dh : 0.0;
+  Cross(dhy, uc, jsc);
+  for (int a = 0; a < 3; ++a) { L.push_back(std::string("L_Jspin_Sc_") + ax[a]); V.push_back(js[a] - jsc[a]); }
 }
 
 //------------------------------------------------------------------------------------------
@@ -761,7 +781,7 @@ void TDEDmde(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
 // tde_moments' local region: pass A the D-weighted centroid c_q and mean velocity v_q
 // (relative to x_m, v_m), pass B relative to (c_q, v_q): M, the residual first moment
 // sum D (x - c) (3), J_spin from D (v - v_c) (3) and from S (3), I^ij about c (6).
-constexpr int kSpinA = 7, kSpinB = 16;
+constexpr int kSpinA = 7, kSpinB = 23;   // B: + sum S (3), sum D h, sum D h (x - c) (3)
 
 //! the per-region spin sums for NR regions: region q = |x - x_m| < rb[q] and (df[q] <= 0 or rho > df[q] rho_max).
 //! tde_spin is NR = 4 (balls r1, r2, r3; the r3 ball with rho > red_spin_rhofrac rho_max); tde_spin_core (R-302 6(b),
@@ -827,7 +847,10 @@ void TDESpinRegions(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm,
       for (int a = 0; a < 3; ++a) u[n++] = dm*Y[a];
       Cross(Y, Du, l); for (int a = 0; a < 3; ++a) u[n++] = l[a];
       Cross(Y, S, l); for (int a = 0; a < 3; ++a) u[n++] = l[a];
-      Sym2(u, n, dm, Y);
+      n = Sym2(u, n, dm, Y);
+      for (int a = 0; a < 3; ++a) u[n++] = S[a];          // sum S
+      u[n++] = dm*c.h;                                     // sum D h
+      for (int a = 0; a < 3; ++a) u[n++] = dm*c.h*Y[a];  // sum D h (x - c)
     }
   }, pb);
   L.clear(); V.clear();
@@ -844,6 +867,11 @@ void TDESpinRegions(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm,
     for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_D_" + ax[a]); V.push_back(u[4 + a]); }
     for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_S_" + ax[a]); V.push_back(u[7 + a]); }
     for (int a = 0; a < 6; ++a) { L.push_back(p + "I_" + ij[a]); V.push_back(u[10 + a]); }
+    // J_spin (S) with the bulk covariant velocity removed (user 2026-12-09): J_S - (sum D h (x - c)) x (sum S / sum D h)
+    Real uc[3], jc[3];
+    for (int a = 0; a < 3; ++a) uc[a] = u[19] > 0.0 ? u[16 + a]/u[19] : 0.0;
+    Cross(u + 20, uc, jc);
+    for (int a = 0; a < 3; ++a) { L.push_back(p + "Jspin_Sc_" + ax[a]); V.push_back(u[7 + a] - jc[a]); }
   }
 }
 

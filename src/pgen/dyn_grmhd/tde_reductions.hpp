@@ -210,8 +210,13 @@ void TDEReductionInit(ParameterInput *pin) {
     if (nn > 0.0) for (int a = 0; a < 3; ++a) tde_red.n0[a] = n[a]/nn;
   }
   {
-    const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.677);
-    const Real rt = pin->GetOrAddReal("problem", "red_rt", 16.4);
+    // R-310 as resolved (C-323): defaults = the B.1 TOV star's own surface (log `TOV INITIAL DATA`:
+    // areal R* = 0.690799, M* = 7.46932e-5), r_t = R* (M_BH/M*)^(1/3) with M_BH = <cfc> puncture_mass.
+    // (Before 2026-12-10 the defaults were 0.677 and 16.4; every row writes its dE.)
+    const Real mbh = pin->DoesParameterExist("cfc", "puncture_mass") ?
+                     pin->GetReal("cfc", "puncture_mass") : 1.0;
+    const Real rs = pin->GetOrAddReal("problem", "red_rstar", 0.690799);
+    const Real rt = pin->GetOrAddReal("problem", "red_rt", rs*std::cbrt(mbh/7.46932e-5));
     tde_red.hist_dE = rs/(rt*rt);
   }
   tde_red.init = true;

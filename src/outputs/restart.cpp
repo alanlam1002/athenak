@@ -225,6 +225,9 @@ void RestartOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   // gram accreted so far.  Same mechanism used for file_number/last_time just above.
   if (pm->pmb_pack->pcfc != nullptr) {
     pin->SetReal("cfc", "puncture_mass", pm->pmb_pack->pcfc->puncture_mass_);
+    // C-325: the same value under a key no deck sets, so a -i deck given with -r cannot reset it
+    // (main.cpp restores <cfc> puncture_mass from it after the deck is read)
+    pin->SetReal("cfc", "puncture_mass_rst", pm->pmb_pack->pcfc->puncture_mass_);
     // Phase 2 M2 xidot-controller state (xi, xidot, filter, target); no-op otherwise
     pm->pmb_pack->pcfc->SaveFrameState(pin);
   }

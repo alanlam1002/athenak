@@ -128,8 +128,11 @@ def cells(fn, rcut=3.0, nscal=1):
     # base6+ restarts append <job> restart_state (nstate cell arrays) after u_adm (restart.cpp)
     if t['dsize'] < exp or (t['dsize'] - exp) % (ncc * 8):
         raise SystemExit(f'data_size {t["dsize"]} != expected {exp} + k x {ncc * 8} (nscal={nscal}?)')
-    mm = np.memmap(fn, dtype=np.float64, mode='r', offset=t['data_off'],
-                   shape=(nmb, t['dsize'] // 8))
+    # c362: read whole groups of MeshBlocks with one sequential read (~1 GiB); a per-block np.memmap view page-faulted
+    # Lustre at ~23 MB/s (R50H 00012, 524 GB). The bytes are the same; only the read pattern changes.
+    rlen = t['dsize'] // 8
+    kch = max(1, (1 << 30) // (rlen * 8))
+    fh = open(fn, 'rb'); buf, b0 = None, -1
     ll, lev = t['ll'], t['ll'][:, 3]
     w = np.array([x1max - x1min, x2max - x2min, x3max - x3min])
     lo = np.array([x1min, x2min, x3min])
@@ -142,7 +145,11 @@ def cells(fn, rcut=3.0, nscal=1):
     ic = (np.arange(nx) + 0.5)
     xbh, xdot = frame_state(t['par'], t['time'])
     for b in range(nmb):
-        rec = mm[b]
+        if b // kch != b0:
+            b0 = b // kch; n = min(kch, nmb - b0 * kch)
+            fh.seek(t['data_off'] + b0 * kch * rlen * 8)
+            buf = np.fromfile(fh, dtype=np.float64, count=n * rlen).reshape(n, rlen)
+        rec = buf[b - b0 * kch]
         cons = rec[:nmhd * ncc].reshape(nmhd, no, no, no)[:, s, s, s]
         adm = rec[nmhd * ncc + bsz:nmhd * ncc + bsz + 17 * ncc].reshape(17, no, no, no)[:, s, s, s]
         ext = w / 2.0**lev[b]

@@ -81,6 +81,8 @@ DvceArray5D<Real> sv_u, sv_w, sv_bcc;
 DvceFaceFld4D<Real> *sv_b = nullptr, *sv_e = nullptr;
 // history state
 bool hist_first = true;
+bool qbud_header = false;
+std::string pin_basename;
 Real iref = 0.0, qmax0 = 0.0;
 bool have_prev = false;
 Real t_prev = 0.0;
@@ -90,6 +92,8 @@ void GRTBoundary(Mesh *pm);
 void GRTBoundaryE(MeshBlockPack *pmbp);
 void GRTFinal(ParameterInput *pin, Mesh *pm);
 void GRTHistory(HistoryData *pdata, Mesh *pm);
+Real NormDivB(MeshBlockPack *pmbp);
+constexpr int kNHist = 20;  // NHISTORY_VARIABLES
 void SetExactState(MeshBlockPack *pmbp, const GRT &g);
 void SaveState(MeshBlockPack *pmbp);
 
@@ -396,6 +400,7 @@ void ProblemGenerator::ResistiveGRTests(ParameterInput *pin, const bool restart)
   }
   pgen_final_func = GRTFinal;
   user_hist_func = GRTHistory;
+  pin_basename = pin->GetString("job", "basename");
   const std::string test = pin->GetString("problem", "test");
   if (test == "wald") {
     gt.type = kWald;
@@ -1097,17 +1102,71 @@ void SigmaDecades(MeshBlockPack *pmbp, Real cnt[kNDec]) {
 }
 
 //----------------------------------------------------------------------------------------
+//! GR2a(ii)/GR3 normalised div B (07 v2.22): max over active cells of |div B~| dx_min,
+//! divided by the max |B~| over the faces of active cells.
+Real NormDivB(MeshBlockPack *pmbp) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  resistive::ResistiveDynGR *pr = pmbp->pdyngr->presist;
+  const bool excise = (pr != nullptr) && pr->excise;
+  auto exc = excise ? pr->exc : DvceArray4D<int>("grt_noexc", 1, 1, 1, 1);
+  auto b1 = pmbp->pmhd->b0.x1f, b2 = pmbp->pmhd->b0.x2f, b3 = pmbp->pmhd->b0.x3f;
+  Real dm = 0.0, bm = 0.0;
+  Kokkos::parallel_reduce("grt_divbn",
+      Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, ks, js, is},
+                                             {nmb, ke + 1, je + 1, ie + 1}),
+  KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &a, Real &b) {
+    if (excise && exc(m, k, j, i) == 1) return;
+    auto &s = size.d_view(m);
+    const Real dv = (b1(m, k, j, i+1) - b1(m, k, j, i))/s.dx1 +
+                    (b2(m, k, j+1, i) - b2(m, k, j, i))/s.dx2 +
+                    (b3(m, k+1, j, i) - b3(m, k, j, i))/s.dx3;
+    a = fmax(a, fabs(dv)*fmin(s.dx1, fmin(s.dx2, s.dx3)));
+    b = fmax(b, fmax(fmax(fabs(b1(m, k, j, i)), fabs(b1(m, k, j, i+1))),
+                     fmax(fmax(fabs(b2(m, k, j, i)), fabs(b2(m, k, j+1, i))),
+                          fmax(fabs(b3(m, k, j, i)), fabs(b3(m, k+1, j, i))))));
+  }, Kokkos::Max<Real>(dm), Kokkos::Max<Real>(bm));
+#if MPI_PARALLEL_ENABLED
+  Real mx[2] = {dm, bm};
+  MPI_Allreduce(MPI_IN_PLACE, mx, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+  dm = mx[0];
+  bm = mx[1];
+#endif
+  return (bm > 0.0) ? dm/bm : 0.0;
+}
+
+//----------------------------------------------------------------------------------------
 void GRTHistory(HistoryData *pdata, Mesh *pm) {
-  const char *lab[19] = {"Qact", "qacc0", "qacc1", "qres", "qmax", "qabs", "divb_a",
-                         "divb", "errB", "errE", "EdotB", "dBdt", "nEgtB", "erho", "eur",
-                         "eb2", "Pem", "OmF", "PhiH"};
-  pdata->nhist = 19;
-  for (int n = 0; n < 19; ++n) pdata->label[n] = lab[n];
+  const char *lab[kNHist] = {"Qact", "qacc0", "qacc1", "qres", "qmax", "qabs",
+                              "divb_a", "divb", "errB", "errE", "EdotB", "dBdt", "nEgtB",
+                              "erho", "eur", "eb2", "Pem", "OmF", "PhiH", "divbn"};
+  pdata->nhist = kNHist;
+  for (int n = 0; n < kNHist; ++n) pdata->label[n] = lab[n];
   MeshBlockPack *pmbp = pm->pmb_pack;
   resistive::ResistiveDynGR *pr = pmbp->pdyngr->presist;
-  Real q = 0.0, qabs = 0.0, qmax = 0.0, qa[2] = {0.0, 0.0}, res = 0.0;
+  Real q = 0.0, qabs = 0.0, qmax = 0.0, qa[2] = {0.0, 0.0}, res = 0.0, qbud = 0.0;
   if (pr != nullptr) {
     pr->ActiveCharge(&q, &qabs, &qmax);
+    qbud = pr->QCBudget(q, qabs);
+    // GR2a(iii) budget at this output (the history has no free columns)
+    if (pr->qc_mode > 0 && global_variable::my_rank == 0) {
+      std::string fn = pin_basename + ".qbud.txt";
+      FILE *fb = std::fopen(fn.c_str(), qbud_header ? "a" : "w");
+      if (fb != nullptr) {
+        if (!qbud_header) {
+          std::fprintf(fb, "# time cycle Qact qabs Q0 sum_phi_out sum_phi_exc "
+                       "sum_abs_phi_out sum_abs_phi_exc qbud\n");
+        }
+        std::fprintf(fb, "%.16e %d %.16e %.16e %.16e %.16e %.16e %.16e %.16e %.6e\n",
+                     pm->time, pm->ncycle, q, qabs, pr->qc_q0, pr->qc_phi_int[0],
+                     pr->qc_phi_int[1], pr->qc_phi_abs[0], pr->qc_phi_abs[1], qbud);
+        std::fclose(fb);
+      }
+    }
+    qbud_header = true;
     qa[0] = pr->qacc[0];
     qa[1] = pr->qacc[1];
 #if MPI_PARALLEL_ENABLED
@@ -1144,14 +1203,15 @@ void GRTHistory(HistoryData *pdata, Mesh *pm) {
   auto rat = [](Real a, Real b) { return (b > 0.0) ? a/b : 0.0; };
   const Real rh = 1.0 + sqrt(1.0 - gt.spin*gt.spin);
   const Real omh = gt.spin/(2.0*rh);
-  Real v[19] = {q, qa[0], qa[1], res, qmax, qabs, divb_a, divb,
+  const Real divbn = NormDivB(pmbp);
+  Real v[kNHist] = {q, qa[0], qa[1], res, qmax, qabs, divb_a, divb,
                 rat(d[kDErrB], d[kDVol]), rat(d[kDErrE], d[kDVol]),
                 rat(d[kDEB], d[kDVolEB]), rat(d[kDBdt], d[kDVolBdt]), d[kDEgtB],
                 rat(d[kDErho], d[kDNrho]), rat(d[kDEur], d[kDNur]),
                 rat(d[kDEb2], d[kDNb2]), d[kDPem],
-                (omh > 0.0) ? rat(d[kDFtth], d[kDFthp])/omh : 0.0, d[kDPhi]};
+                (omh > 0.0) ? rat(d[kDFtth], d[kDFthp])/omh : 0.0, d[kDPhi], divbn};
   // everything is global already: rank 0 only (the history writer sums over ranks)
-  for (int n = 0; n < 19; ++n) {
+  for (int n = 0; n < kNHist; ++n) {
     pdata->hdata[n] = (global_variable::my_rank == 0) ? v[n] : 0.0;
   }
 }
@@ -1238,6 +1298,7 @@ void GRTFinal(ParameterInput *pin, Mesh *pm) {
                rat(d[kDEur], d[kDNur]), rat(d[kDEb2], d[kDNb2]));
   std::fprintf(fp, "EdotB %.16e\nnEgtB %.0f\n", rat(d[kDEB], d[kDVolEB]), d[kDEgtB]);
   std::fprintf(fp, "divb_active %.16e\ndivb_all %.16e\n", divb_a, divb);
+  std::fprintf(fp, "divb_norm %.16e\n", NormDivB(pmbp));
   std::fprintf(fp, "qmax %.16e\nqmax0 %.16e\nQact %.16e\nqabs %.16e\n", qmax, qmax0, q,
                qabs);
   std::fprintf(fp, "sigma_decades_from_1e-3");

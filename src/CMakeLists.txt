@@ -58,6 +58,7 @@ add_executable(
         dyn_grmhd/resistive/resistive_diagnostics.cpp
         dyn_grmhd/resistive/resistive_dyngr.cpp
         dyn_grmhd/resistive/resistive_dyngr_tasks.cpp
+        dyn_grmhd/resistive/resistive_qcheck.cpp
 
         eos/eos.cpp
         eos/ideal_hyd.cpp

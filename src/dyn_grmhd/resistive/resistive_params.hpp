@@ -37,6 +37,8 @@
 //!   resistive_hist_dt      = -1 (K5-run histogram interval; <= 0: hst output dt)
 //!   resistive_dup_diag     = false (item G: duplicated-face E~/B mismatches at each
 //!                                   histogram output, <basename>.rdup.txt)
+//!   resistive_qcheck       = none|budget|full (S3-Q local charge balance, GR2a(iii)
+//!                            budget; diagnostic only, <basename>.qchk.txt)
 
 #include <string>
 
@@ -70,6 +72,7 @@ struct ResistiveParams {
   Real sigma_max = 0.0;   // <mhd> sigma_max: fluid density floor rho >= B^2/sigma_max
   Real hist_dt = -1.0;    // K5-run histogram output interval
   bool dup_diag = false;  // item G drift diagnostic
+  int qcheck = 0;         // S3-Q / GR2a(iii): 0 none, 1 budget, 2 full
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default, 07 v2.9); d4 default offset
   // (DECISIONS 25)
   bool floor_accept = true;

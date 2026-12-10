@@ -228,6 +228,15 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
       psync[r]->InitializeBuffers(1);
     }
   }
+  // S3-Q / GR2a(iii) diagnostic (resistive_qcheck.cpp); off by default
+  qc_mode = params.qcheck;
+  if (qc_mode > 0) {
+    if (params.freeze_background) {
+      Fatal(__LINE__, "resistive_qcheck cannot be combined with "
+            "resistive_freeze_background");
+    }
+    QCAllocate(pin);
+  }
 }
 
 ResistiveDynGR::~ResistiveDynGR() {
@@ -239,6 +248,7 @@ ResistiveDynGR::~ResistiveDynGR() {
   for (int r = 0; r < kNFB; ++r) delete pbval_fb[r];
   delete pbval_dup;
   for (int r = 0; r < kNSync; ++r) delete psync[r];
+  for (int r = 0; r < 3; ++r) delete qc_sync[r];
 }
 
 //----------------------------------------------------------------------------------------
@@ -452,6 +462,7 @@ TaskStatus ResistiveDynGR::CopyE(Driver *d, int stage) {
   if (stage == 1) {
     qacc_n[0] = qacc[0];
     qacc_n[1] = qacc[1];
+    if (qc_mode == 2) QCStepStart();
     Kokkos::deep_copy(DevExeSpace(), e1.x1f, e0.x1f);
     Kokkos::deep_copy(DevExeSpace(), e1.x2f, e0.x2f);
     Kokkos::deep_copy(DevExeSpace(), e1.x3f, e0.x3f);
@@ -466,6 +477,7 @@ TaskStatus ResistiveDynGR::RecvH(Driver *d, int stage) {
   return pbval_e->RecvAndUnpackFluxFC(hfld);
 }
 TaskStatus ResistiveDynGR::SendE(Driver *d, int stage) {
+  if (qc_mode == 2) QCSnap();
   RestrictE();
   return pbval_e->PackAndSendFC(e0, coarse_e0);
 }
@@ -473,6 +485,7 @@ TaskStatus ResistiveDynGR::RecvE(Driver *d, int stage) {
   return pbval_e->RecvAndUnpackFC(e0, coarse_e0);
 }
 TaskStatus ResistiveDynGR::SendEI(Driver *d, int stage) {
+  if (qc_mode == 2) QCSnap();
   RestrictE();
   return pbval_ei->PackAndSendFC(e0, coarse_e0);
 }
@@ -481,6 +494,7 @@ TaskStatus ResistiveDynGR::RecvEI(Driver *d, int stage) {
 }
 TaskStatus ResistiveDynGR::SendEP(Driver *d, int stage) {
   if (stage != 1) return TaskStatus::complete;
+  if (qc_mode == 2) QCSnap();
   RestrictE();
   return pbval_ep->PackAndSendFC(e0, coarse_e0);
 }
@@ -490,6 +504,7 @@ TaskStatus ResistiveDynGR::RecvEP(Driver *d, int stage) {
 }
 TaskStatus ResistiveDynGR::SendEP2(Driver *d, int stage) {
   if (stage != 1) return TaskStatus::complete;
+  if (qc_mode == 2) QCSnap();
   RestrictE();
   return pbval_ep2->PackAndSendFC(e0, coarse_e0);
 }
@@ -546,12 +561,15 @@ void ResistiveDynGR::ProlongE() {
 // is the conducting-wall condition for B but not for E; only periodic/outflow are tested.
 TaskStatus ResistiveDynGR::ApplyBCsE(Driver *d, int stage) {
   ProlongE();
-  if (pmy_pack->pmesh->strictly_periodic) return TaskStatus::complete;
-  MeshBoundaryValues::BFieldBCs(pmy_pack, pbval_e->b_in, e0);
-  if (user_bc_e != nullptr) {
-    // A4 Dirichlet: the pgen sets U, W, B~ and E~ in the user-BC ghosts
-    user_bc_e(pmy_pack);
+  if (!(pmy_pack->pmesh->strictly_periodic)) {
+    MeshBoundaryValues::BFieldBCs(pmy_pack, pbval_e->b_in, e0);
+    if (user_bc_e != nullptr) {
+      // A4 Dirichlet: the pgen sets U, W, B~ and E~ in the user-BC ghosts
+      user_bc_e(pmy_pack);
+    }
   }
+  // S3-Q write detector: active faces changed since the matching Send (none expected)
+  if (qc_mode == 2) QCDetect();
   return TaskStatus::complete;
 }
 TaskStatus ResistiveDynGR::ApplyBCsEP(Driver *d, int stage) {
@@ -1275,6 +1293,7 @@ void ResistiveDynGR::SurfaceSums(const DvceFaceFld4D<Real> &f, Real s[2]) const 
   const bool multi_d = pmy_pack->pmesh->multi_d;
   const bool three_d = pmy_pack->pmesh->three_d;
   auto exm = exc;
+  const bool xon = excise;  // s[1] = 0 without excision (exc is a dummy then)
   auto &size = pmy_pack->pmb->mb_size;
   auto &bcs = pmy_pack->pmb->mb_bcs;
   s[0] = s[1] = 0.0;
@@ -1302,6 +1321,7 @@ void ResistiveDynGR::SurfaceSums(const DvceFaceFld4D<Real> &f, Real s[2]) const 
       const BoundaryFlag bl = bcs.d_view(m, 2*d), bh = bcs.d_view(m, 2*d + 1);
       if (n == lo && bl != BoundaryFlag::block && bl != BoundaryFlag::periodic) a0 -= v;
       if (n == hi && bh != BoundaryFlag::block && bh != BoundaryFlag::periodic) a0 += v;
+      if (!xon) return;
       const bool xl = exm(m, km, jm, im) == 1, xr = exm(m, k, j, i) == 1;
       if (xr && !xl && n > lo) a1 += v;   // active cell on the low side
       if (xl && !xr && n < hi) a1 -= v;   // active cell on the high side
@@ -1390,6 +1410,8 @@ TaskStatus ResistiveDynGR::CTE(Driver *pdriver, int stage) {
   const bool capture = frz && !esrc_set;
   if (capture) FreezeBackground(gam0, gam1, beta_dt, 0);
 
+  // S3-Q / GR2a(iii): the convective face current of this stage, as applied below
+  if (qc_mode > 0) QCStoreConv(pdriver, stage);
   // A2: E~ is frozen on faces between two excised cells (saved here, restored below)
   if (excise) ExcFreeze(false);
   auto ex1 = e0.x1f, ex1o = e1.x1f, q1 = qflx.x1f;

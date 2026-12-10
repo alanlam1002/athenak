@@ -35,7 +35,8 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_newton_tol", "resistive_newton_maxit", "resistive_allow_incomplete",
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
-    "resistive_fail_reason_cycles", "resistive_dup_diag", "resistive_rexcise"};
+    "resistive_fail_reason_cycles", "resistive_dup_diag", "resistive_rexcise",
+    "resistive_qcheck"};
   return keys;
 }
 
@@ -154,6 +155,18 @@ ResistiveParams ParseResistiveParams(ParameterInput *pin, const std::string &blo
   rp.hist_dt = pin->GetOrAddReal(block, "resistive_hist_dt", -1.0);
   // item G (07 v2.17 §4.1) drift diagnostic of duplicated faces at each rhist output
   rp.dup_diag = pin->GetOrAddBoolean(block, "resistive_dup_diag", false);
+  // S3-Q (07 v2.21 §4.1, DECISIONS 28): diagnostic only
+  std::string qc = pin->GetOrAddString(block, "resistive_qcheck", "none");
+  if (qc == "none") {
+    rp.qcheck = 0;
+  } else if (qc == "budget") {
+    rp.qcheck = 1;
+  } else if (qc == "full") {
+    rp.qcheck = 2;
+  } else {
+    Fatal(__LINE__, "<" + block + "> resistive_qcheck = '" + qc +
+          "' not recognised; use none|budget|full");
+  }
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default since v2.9, DECISIONS 23)
   rp.floor_accept = pin->GetOrAddBoolean(block, "resistive_floor_accept", true);
   rp.floor_accept_tol = pin->GetOrAddReal(block, "resistive_floor_accept_tol", 1.0e-3);

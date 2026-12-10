@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "athena.hpp"
 #include "parameter_input.hpp"
@@ -234,6 +235,46 @@ class ResistiveDynGR {
   // Over non-excised interior cells: Q_active = sum dV div E~, sum dV |div E~| and
   // max |div E~| (MPI-reduced).
   void ActiveCharge(Real *q, Real *qabs, Real *qmax) const;
+  // S3-Q local charge balance and GR2a(iii) current budget (07 v2.21 §4.1, DECISIONS
+  // 28; <mhd> resistive_qcheck = budget|full, off by default; no effect on the state).
+  // Face currents as applied: qc_jc[e] = qflx of explicit stage e (PR stage e+1),
+  // qc_jo[s] = Ohmic current of implicit stage s+1 from Ohm's law at the one-sided face
+  // solutions. Weighted with the published Pareschi-Russo tableaux (qc_at/qc_a/qc_bt/
+  // qc_b, independent of the Driver arrays), restricted fine->coarse like E~, and
+  // compared per active cell with the change of q~ (full) after every stage that is
+  // followed by a c2p and at the step end; the step-end weights give the time-
+  // integrated outer/excision fluxes (budget and full).
+  int qc_mode = 0;  // 0 none, 1 budget, 2 full
+  bool qc_ready = false;
+  int qc_m = 0;     // implicit stages of the tableau
+  Real qc_at[4][4], qc_a[4][4], qc_bt[4], qc_b[4];
+  // qc_joa[s]: magnitudes of the Ohm terms before cancellation, for the term-magnitude
+  // scale S' (reported next to the registered S; see resistive_qcheck.cpp)
+  std::vector<DvceFaceFld4D<Real>> qc_jc, qc_jo, qc_joa;
+  DvceFaceFld4D<Real> qc_ac{"resist_qc_ac", 1, 1, 1, 1};
+  DvceFaceFld4D<Real> qc_ao{"resist_qc_ao", 1, 1, 1, 1};
+  DvceFaceFld4D<Real> qc_aa{"resist_qc_aa", 1, 1, 1, 1};
+  DvceFaceFld4D<Real> qc_snap{"resist_qc_snap", 1, 1, 1, 1};
+  DvceFaceFld5D<Real> qc_ac_alias{"resist_qc_aca", 1, 1, 1, 1, 1};
+  DvceFaceFld5D<Real> qc_ao_alias{"resist_qc_aoa", 1, 1, 1, 1, 1};
+  DvceFaceFld5D<Real> qc_aa_alias{"resist_qc_aaa", 1, 1, 1, 1, 1};
+  MeshBoundaryValuesCC *qc_sync[3] = {nullptr, nullptr, nullptr};
+  DvceArray4D<int> qc_excl;  // 1: an active face was written outside CT/implicit
+  bool qc_snapped = false, qc_q0_set = false;
+  Real qc_q0 = 0.0, qc_phi_int[2] = {0.0, 0.0}, qc_phi_abs[2] = {0.0, 0.0};
+  Real qc_run_max[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, qc_run_cur[2] = {0.0, 0.0};
+  std::string qc_fname, qc_xname;
+  bool qc_header = false, qc_xheader = false;
+  void QCAllocate(ParameterInput *pin);
+  void QCInit(Driver *d);
+  void QCStepStart();
+  void QCStoreConv(Driver *d, int stage);
+  void QCOhm(Driver *d, int s);
+  void QCSnap();
+  void QCDetect();
+  void QCCheck(Driver *d, int pr_stage, bool step_end);
+  void QCListExcluded();
+  Real QCBudget(Real q, Real qabs);  // GR2a(iii) history column
   // resistive_freeze_background (test only), called from CTE
   void FreezeBackground(Real gam0, Real gam1, Real beta_dt, int mode);
   // esrc sidecar <basename>.esrc.r<rank> (written at capture, read on restart)

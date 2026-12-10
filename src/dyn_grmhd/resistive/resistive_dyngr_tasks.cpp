@@ -408,7 +408,11 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Pre(Driver *d, int sta
 
 template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2PPre(Driver *d, int stage) {
-  if (stage == 1) ResistiveC2P(false, 0);
+  if (stage == 1) {
+    ResistiveC2P(false, 0);
+    // S3-Q checkpoint after PR stage 2 (the last pre-implicit solve)
+    if (presist->qc_mode == 2) presist->QCCheck(d, 2, false);
+  }
   return TaskStatus::complete;
 }
 
@@ -472,6 +476,14 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
     f.Add("emc", presist->emc);
     f.Add("cw", presist->cwork);
     if (presist->params.Offset()) f.Add("doff", presist->doff);
+  }
+  if (stage > 0 && presist->qc_mode > 0) {
+    // S3-Q checkpoint after PR stage stage+2, or the step end (also GR2a(iii) fluxes)
+    if (stage < d->nexp_stages) {
+      if (presist->qc_mode == 2) presist->QCCheck(d, stage + 2, false);
+    } else {
+      presist->QCCheck(d, 0, true);
+    }
   }
   if (stage == d->nexp_stages) {
     presist->MaybeWriteHist(pmy_pack->pmesh->time + pmy_pack->pmesh->dt,
@@ -965,6 +977,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver *pdriver,
   const bool excise = presist->excise;
   auto exc = presist->exc;
   if (excise) presist->QaccFaceSolve(false);
+  // S3-Q / GR2a(iii): Ohmic face current of this implicit stage, before E~ is written
+  if (presist->qc_mode > 0) presist->QCOhm(pdriver, s);
   for (int d = 0; d < 3; ++d) {
     const int iu = (d == 0) ? n1 : n1-1;
     const int ju = (d == 1) ? n2 : n2-1;

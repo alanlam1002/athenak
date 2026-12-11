@@ -99,6 +99,118 @@ Real tde_bhdeb_t_quiet = -1.0;   // time since which both triggers < 1/10 thresh
 Real tde_bhdeb_mbh_last = -1.0, tde_bhdeb_t_last = -1.0;
 std::string tde_bhdeb_rst_state;
 
+// amr_abs_cut (R-315, user 2026-12-11; default off): the no-remnant absolute density floor for
+// tde_track's cuts. Once latched, each cut is max(frac*rho_max, rho_abs) (refine) and
+// max(deref_frac*rho_max, rho_abs*deref_frac/frac) (hold), for the debris level and the fine
+// level separately, so the refined region stops growing as rho_max falls with no remnant.
+// The switch: at each tde_lag row (TDELag, exact global sums: the same on every rank) with
+// t >= amr_abs_tmin, a hit is M_bound_Hill < amr_abs_mbound or rH_status == 2 (no Hill root);
+// amr_abs_nconsec consecutive hits latch it on for the rest of the run. [M, c340 P32: after
+// t_p + 178 a spurious Hill root of ~1e-6 M* at r_H ~ 0.03 M makes status 0 on 98 % of rows,
+// with M_bound_Hill = 0, so status alone would not hold.] Needs a tde_lag output. State in
+// the restart: <problem> amr_abs_cut_state = "active count t_on t_last" (a key no deck sets,
+// C-325); a tde_lag row repeated at a restart (same time) is counted once.
+struct TDEAbsCutParams {
+  bool on = false;
+  Real rho_abs = 0.0, rho_abs_fine = 0.0, tmin = 0.0, mbound = 0.0;
+  int nconsec = 2;
+};
+TDEAbsCutParams tde_abs;
+bool tde_abs_active = false;
+int tde_abs_count = 0;
+Real tde_abs_t_on = -1.0;
+Real tde_abs_t_last = -1.0;   // the last row counted: a row repeated at a restart counts once
+
+void TDEAbsCutReadParams(ParameterInput *pin) {
+  tde_abs.on = pin->DoesParameterExist("problem", "amr_abs_cut") &&
+               pin->GetBoolean("problem", "amr_abs_cut");
+  if (!tde_abs.on) return;
+  auto need = [&](const char *k) {
+    if (!pin->DoesParameterExist("problem", k)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "amr_abs_cut = true needs <problem> " << k << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    return pin->GetReal("problem", k);
+  };
+  tde_abs.rho_abs = need("amr_abs_rho");
+  tde_abs.rho_abs_fine = pin->DoesParameterExist("problem", "amr_abs_rho_fine") ?
+                         pin->GetReal("problem", "amr_abs_rho_fine") : tde_abs.rho_abs;
+  tde_abs.tmin = need("amr_abs_tmin");
+  tde_abs.mbound = need("amr_abs_mbound");
+  tde_abs.nconsec = pin->DoesParameterExist("problem", "amr_abs_nconsec") ?
+                    pin->GetInteger("problem", "amr_abs_nconsec") : 2;
+  // the fine cut nests inside the debris cut (TDERefineTracker's buffer list relies on it)
+  if (!(tde_abs.rho_abs > 0.0) || tde_abs.rho_abs_fine < tde_abs.rho_abs ||
+      tde_abs.nconsec < 1) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "amr_abs_cut needs amr_abs_rho > 0, amr_abs_rho_fine >= amr_abs_rho and "
+              << "amr_abs_nconsec >= 1" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  // the switch is fed by the tde_lag reduction: one red output must list it
+  bool lag = false;
+  for (auto it = pin->block.begin(); it != pin->block.end(); ++it) {
+    if (it->block_name.compare(0, 6, "output") != 0) continue;
+    if (pin->DoesParameterExist(it->block_name, "file_type") &&
+        pin->GetString(it->block_name, "file_type") == "red" &&
+        pin->DoesParameterExist(it->block_name, "variable") &&
+        pin->GetString(it->block_name, "variable").find("tde_lag") != std::string::npos) {
+      lag = true;
+    }
+  }
+  if (!lag) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "amr_abs_cut needs an <output> with file_type = red listing tde_lag" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+// called by TDELag on every rank with the row's exact global values
+void TDEAbsCutUpdate(const Real t, const int status, const Real mbound) {
+  if (!tde_abs.on || tde_abs_active) return;
+  if (t <= tde_abs_t_last) return;
+  tde_abs_t_last = t;
+  if (t < tde_abs.tmin) { tde_abs_count = 0; return; }
+  const bool hit = (status == 2) || (mbound < tde_abs.mbound);
+  tde_abs_count = hit ? tde_abs_count + 1 : 0;
+  if (tde_abs_count >= tde_abs.nconsec) {
+    tde_abs_active = true;
+    tde_abs_t_on = t;
+  }
+  if (global_variable::my_rank == 0 && (hit || tde_abs_active)) {
+    std::cout << std::setprecision(10) << "tde_abscut time=" << t << " rH_status=" << status
+              << " M_bound_Hill=" << mbound << " (thr " << tde_abs.mbound << ") hits="
+              << tde_abs_count << "/" << tde_abs.nconsec;
+    if (tde_abs_active) {
+      std::cout << " SWITCH ON rho_abs=" << tde_abs.rho_abs << " rho_abs_fine="
+                << tde_abs.rho_abs_fine;
+    }
+    std::cout << std::setprecision(6) << std::endl;
+  }
+}
+
+void TDEAbsCutSave(ParameterInput *pin) {
+  if (!tde_abs.on) return;
+  std::ostringstream os;
+  os << std::setprecision(17) << (tde_abs_active ? 1 : 0) << " " << tde_abs_count << " "
+     << tde_abs_t_on << " " << tde_abs_t_last;
+  pin->SetString("problem", "amr_abs_cut_state", os.str());
+}
+
+void TDEAbsCutStage(ParameterInput *pin, bool restart) {
+  if (!(restart && tde_abs.on && pin->DoesParameterExist("problem", "amr_abs_cut_state"))) return;
+  std::istringstream is(pin->GetString("problem", "amr_abs_cut_state"));
+  int a = 0;
+  is >> a >> tde_abs_count >> tde_abs_t_on >> tde_abs_t_last;
+  tde_abs_active = (a != 0);
+  if (global_variable::my_rank == 0) {
+    std::cout << "tde_abscut restored from the restart: active=" << a << " hits="
+              << tde_abs_count << " t_on=" << tde_abs_t_on << " t_last=" << tde_abs_t_last
+              << std::endl;
+  }
+}
+
 // residence (C-233): key (lx1, lx2, lx3, level) -> the first check at which it existed, on the
 // fine-step clock tde_deb_clock (R-301): the clock advances by fine_per_cycle per driver cycle
 // between checks, so with F = 1 (no LTS) it equals pmesh->ncycle and every count is the cycle
@@ -707,6 +819,12 @@ void TDEBhDebSave(Mesh *pm, ParameterInput *pin) {
   ob << std::setprecision(17) << (tde_bhdeb_active ? 1 : 0) << " " << tde_bhdeb_t_quiet << " "
      << tde_bhdeb_mbh_last << " " << tde_bhdeb_t_last;
   pin->SetString("problem", "amr_bh_debris_state", ob.str());
+}
+
+//! tde_track's restart hook (set only when amr_bh_debris or amr_abs_cut is on)
+void TDETrackRstSave(Mesh *pm, ParameterInput *pin) {
+  TDEBhDebSave(pm, pin);
+  TDEAbsCutSave(pin);
 }
 
 //! \fn void TDEDebrisStageResidence(ParameterInput *pin, bool restart)

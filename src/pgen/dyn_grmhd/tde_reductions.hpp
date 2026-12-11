@@ -1119,6 +1119,9 @@ void TDELag(std::vector<std::string> &L, std::vector<Real> &V, Mesh *pm) {
     char buf[32]; std::snprintf(buf, sizeof(buf), "mcum_%.4g", H.edge[k]);
     L.push_back(buf); V.push_back(H.mcum[k]);
   }
+  // amr_abs_cut (R-315, tde_debris_refine.hpp): the no-remnant switch reads this row's status
+  // and M_bound_Hill (exact global sums: the same decision on every rank); no-op when off
+  TDEAbsCutUpdate(pm->time, H.status, s[2*kLagQ + 5]);
 }
 
 //------------------------------------------------------------------------------------------

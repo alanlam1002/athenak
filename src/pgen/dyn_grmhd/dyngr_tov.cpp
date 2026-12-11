@@ -1068,9 +1068,21 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     // amr_bh_debris (R-306 item 3): the debris-aware hole floor for tde_track too; read only
     // when the key exists (off: no keys added, no restart hook)
     TDEBhDebReadParams(pin);
-    if (tde_deb.bhdeb) {
-      user_rst_save_func = &TDEBhDebSave;
+    // amr_abs_cut (R-315): the no-remnant absolute floor; read only when the key exists
+    TDEAbsCutReadParams(pin);
+    // the floored hold cuts must nest too (fine-warm implies warm: the buffer list relies on it)
+    if (tde_abs.on && tde_ref.lev_debris_fine >= 0 &&
+        tde_abs.rho_abs_fine*(tde_ref.deref_frac_fine/tde_ref.rho_frac_fine) <
+        tde_abs.rho_abs*(tde_ref.deref_frac/tde_ref.rho_frac)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+                << "amr_abs_cut: amr_abs_rho_fine*amr_deref_frac_fine/amr_density_frac_fine must "
+                << "be >= amr_abs_rho*amr_deref_frac/amr_density_frac" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (tde_deb.bhdeb || tde_abs.on) {
+      user_rst_save_func = &TDETrackRstSave;
       TDEBhDebStage(pin, restart);
+      TDEAbsCutStage(pin, restart);
     }
   } else if (amr_cond == "tde_debris") {
     // BH box (shared with tde_track) and, for amr_dryrun, tde_track's own debris cut
@@ -1582,11 +1594,23 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
   const int lev_bh_now = TDEBhDebLevel(pmbp, xbh, 50);
   const Real r2_bh      = SQR(tde_ref.rad_bh);
   const Real r2_bh_fine = SQR(tde_ref.rad_bh_fine);
-  const Real rho_cut    = tde_ref.rho_frac*rho_max;
-  const Real rho_dcut   = tde_ref.deref_frac*rho_max;
   const bool fine_on    = (tde_ref.lev_debris_fine >= 0);
-  const Real rho_cut_f  = tde_ref.rho_frac_fine*rho_max;     // used only when fine_on
-  const Real rho_dcut_f = tde_ref.deref_frac_fine*rho_max;
+  Real rho_cut    = tde_ref.rho_frac*rho_max;
+  Real rho_dcut   = tde_ref.deref_frac*rho_max;
+  Real rho_cut_f  = tde_ref.rho_frac_fine*rho_max;     // used only when fine_on
+  Real rho_dcut_f = tde_ref.deref_frac_fine*rho_max;
+  // amr_abs_cut (R-315): once latched (no remnant after amr_abs_tmin), each cut is floored at
+  // its absolute value and each hold cut at the same value times the hold/refine ratio of its
+  // relative cuts, so the hysteresis band is unchanged. Off or not latched: the cuts above.
+  if (tde_abs.on && tde_abs_active) {
+    rho_cut  = std::fmax(rho_cut, tde_abs.rho_abs);
+    rho_dcut = std::fmax(rho_dcut, tde_abs.rho_abs*(tde_ref.deref_frac/tde_ref.rho_frac));
+    if (fine_on) {
+      rho_cut_f  = std::fmax(rho_cut_f, tde_abs.rho_abs_fine);
+      rho_dcut_f = std::fmax(rho_dcut_f,
+          tde_abs.rho_abs_fine*(tde_ref.deref_frac_fine/tde_ref.rho_frac_fine));
+    }
+  }
 
   // Buffer: the AABBs of every block (all ranks) above the derefinement cut, with a
   // flag for whether it is also above the refinement cut. A block wants the debris

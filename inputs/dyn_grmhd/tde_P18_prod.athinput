@@ -124,9 +124,10 @@ refinement          = adaptive  # was static -- see header note on the SetNeighb
 max_nmb_per_rank    = 400
 num_levels          = 6         # D2: +1 level (finest dx 1/16 unchanged)
 refinement_interval = 1
-ncycle_check        = 1         # check every cycle -- the star moves far less than
-                                 # one level-4 block-width per cycle (v0=0.1357c *
-                                 # dt~0.03), comfortably fast enough to keep up.
+ncycle_check        = 4         # 2026-12-11 (user: "adopt ncycle_check = 4 in production"; C-333): check every
+                                 # 4 cycles. c364 (P32, t_p+150 -> 200): 1.25x faster (regrid wall 41 -> 28 %),
+                                 # dM/dE, debris K and H_z unchanged to <= 0.15 % (H_z 0.7 %). Was 1 (every
+                                 # cycle; the star moves ~0.004 M per cycle, far below a block width).
 
 <amr_criterion0>
 method = user           # dispatches to TDERefineTracker (dyngr_tov.cpp), enrolled

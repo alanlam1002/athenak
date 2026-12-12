@@ -325,6 +325,16 @@ frame_ramp_shape = smoothstep   # C^1 ramp
 frame_ramp_time = 50.0
 frame_lost_arm_time = 541.1   # t_p + 50
 <problem>
+# R-315 (user 2026-12-11 option (a); C-332, C-335): the no-remnant absolute floor. Acts only after amr_abs_tmin (C1 = t_p + 50;
+# set per run) once M_bound_Hill < amr_abs_mbound (or no Hill root) on 2 consecutive tde_lag rows: then each tde_track cut is
+# max(frac*rho_max, rho_abs). Values = P10 (P32)'s cuts frozen at t_p + 300 [the emulator projects ~494 blocks/rank at t_p+496
+# vs 691; c367: dM/dE, K, H_z unchanged to <= 0.2 % over t_p+303->350]. With a remnant (this P18) it never switches (c366c).
+amr_abs_cut = true
+amr_abs_rho = 3.0e-8         # the debris-level (1/16) floor
+amr_abs_rho_fine = 3.0e-7    # the fine-level (1/32) floor
+amr_abs_tmin = 541.1         # C1 = t_p + 50 (per run)
+amr_abs_mbound = 7.5e-8      # 1e-3 M*
+amr_abs_nconsec = 2
 red_lag_dw = 0.125   # R-304 P4(a): the L1/L2 slab width (M); 4 cells at 1/32, 8 at 1/64 (c341b)
 isotropic   = true      # required: CFC solves for the isotropic-gauge metric AND
                          # is required by star_vel_x1/2/3 (see dyngr_tov.cpp)

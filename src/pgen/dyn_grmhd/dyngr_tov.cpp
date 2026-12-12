@@ -111,6 +111,16 @@ void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin);
 void TDEDebrisStageResidence(ParameterInput *pin, bool restart);
 #include "tde_debris_refine.hpp"
 #include "tde_reductions.hpp"
+#include "tde_thick_refine.hpp"
+
+namespace {
+// tde_track's restart hook (set only when amr_bh_debris, amr_abs_cut or amr_thick is on); the
+// first two calls are TDETrackRstSave's, so amr_thick off leaves the saved state as before
+void TDETrackRstSaveAll(Mesh *pm, ParameterInput *pin) {
+  TDETrackRstSave(pm, pin);
+  TDEThickSave(pin);
+}
+}  // namespace
 
 namespace {
 struct TOVParams {
@@ -1079,10 +1089,13 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                 << "be >= amr_abs_rho*amr_deref_frac/amr_density_frac" << std::endl;
       std::exit(EXIT_FAILURE);
     }
-    if (tde_deb.bhdeb || tde_abs.on) {
-      user_rst_save_func = &TDETrackRstSave;
+    // amr_thick (R-317): the core-thickness criterion; read only when the key exists
+    TDEThickReadParams(pin);
+    if (tde_deb.bhdeb || tde_abs.on || tde_thk.on) {
+      user_rst_save_func = &TDETrackRstSaveAll;
       TDEBhDebStage(pin, restart);
       TDEAbsCutStage(pin, restart);
+      TDEThickStage(pin, restart);
     }
   } else if (amr_cond == "tde_debris") {
     // BH box (shared with tde_track) and, for amr_dryrun, tde_track's own debris cut
@@ -1595,6 +1608,9 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
   const Real r2_bh      = SQR(tde_ref.rad_bh);
   const Real r2_bh_fine = SQR(tde_ref.rad_bh_fine);
   const bool fine_on    = (tde_ref.lev_debris_fine >= 0);
+  // amr_thick (R-317; tde_thick_refine.hpp): the per-check sums and levels (collective: every rank
+  // calls it at every check; a no-op when off). Its base is the finest debris level.
+  TDEThickUpdate(pmesh, fine_on ? tde_ref.lev_debris_fine : tde_ref.lev_debris);
   Real rho_cut    = tde_ref.rho_frac*rho_max;
   Real rho_dcut   = tde_ref.deref_frac*rho_max;
   Real rho_cut_f  = tde_ref.rho_frac_fine*rho_max;     // used only when fine_on
@@ -1709,6 +1725,7 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
     }
     if (deb_hot) { want = std::max(want, tde_ref.lev_debris); }
     if (fin_hot) { want = std::max(want, tde_ref.lev_debris_fine); }
+    if (tde_thk.on) { want = std::max(want, TDEThickWant(x1min, x1max, x2min, x2max, x3min, x3max)); }
     if (tde_ref.pin_level >= 0 && x1min < tde_ref.pin_box && x1max > -tde_ref.pin_box &&
         x2min < tde_ref.pin_box && x2max > -tde_ref.pin_box &&
         x3min < tde_ref.pin_box && x3max > -tde_ref.pin_box) {

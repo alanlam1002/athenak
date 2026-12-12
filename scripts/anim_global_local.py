@@ -16,7 +16,7 @@ RUNDIR may be a comma-separated list of segments of one run (e.g. a run and its 
 continuation in another directory); their prim_xy dumps are joined in time order, later
 segments winning on duplicate times.
 
-    anim_global_local.py RUNDIR[,RUNDIR2...] [--label L4] [--half 40] [--every 1] [--rt 16.4]
+    anim_global_local.py RUNDIR[,RUNDIR2...] [--label L4] [--half 40] [--every 1] [--rt RT]
                          [--periapsis 10] [--mesh 0.4] [--out DIR]
 
 --mesh W draws the meshblock outlines on the global panel (line width W) and writes
@@ -43,6 +43,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tde_ovn_plots as O                         # noqa: E402
 from tde_ensemble_plots import bc                 # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 B = 'cfc_tde_wd_imbh_parabolic_tracker'
 # not on PATH on Aurora login nodes (the ffmpeg/7.1 module does not expose it)
@@ -135,7 +137,7 @@ def main():
     ap.add_argument('--fps', type=int, default=10)
     ap.add_argument('--dpi', type=int, default=60)
     ap.add_argument('--nproc', type=int, default=16)
-    ap.add_argument('--rt', type=float, default=16.4, help='tidal radius [M]; 0 = off')
+    ap.add_argument('--rt', type=float, default=RT, help='tidal radius [M] (tde_star.RT); 0 = off')
     ap.add_argument('--periapsis', type=float, default=10.0, help='geodesic areal r_p; 0 = off')
     ap.add_argument('--mesh', type=float, default=0.0,
                     help='meshblock outlines on the global panel, line width (e.g. 0.4); 0 = off')

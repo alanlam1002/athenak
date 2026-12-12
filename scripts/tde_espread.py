@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """R-304 P2: the debris' energy spread and when it freezes, from the in-run dM/dE (tde_dmde .red; bins in units of
-dE = red_rstar/red_rt^2, src/pgen/dyn_grmhd/tde_reductions.hpp tde_dmde: core [-4, 4) in 0.1, octave wings, the
+dE = red_rstar/red_rt^2 (the row's `dE` column; converted to tde_star.DE = R*/r_t^2 of the TOV star, R-310), src/pgen/dyn_grmhd/tde_reductions.hpp tde_dmde: core [-4, 4) in 0.1, octave wings, the
 same layout for E = -u_t - 1 and E_B = -h u_t - 1). Read-only on the runs.
 
 Per output row and for E and E_B:
@@ -17,7 +17,7 @@ The impulse estimate (Schwarzschild, beside the measurement): the spread of -u_t
   2013). Areal r_p and r_t; G = c = M_BH = 1. (Argued: an estimate of the frozen width's scale, not a prediction of
   its shape.)
 
-    tde_espread.py LABEL=SEG1[,SEG2]:T_P:R_P [...] --out DIR [--window 20] [--tol 0.05] [--rt 16.4] [--rstar 0.677]
+    tde_espread.py LABEL=SEG1[,SEG2]:T_P:R_P [...] --out DIR [--window 20] [--tol 0.05] [--rt RT] [--rstar R_STAR]
 Outputs: DIR/espread.png (W98, W80, quantiles against t - t_p per run; the final W98 against beta), espread.csv
 (every row), espread_summary.json (per run: the freezing time, the values at t_p + 50, t_p + 150 and the last, and
 dE_S/dE_N)."""
@@ -29,6 +29,8 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tde_red_dashboard import load_red  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 QS = [0.01, 0.10, 0.50, 0.90, 0.99]
 
@@ -90,8 +92,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--window', type=float, default=20.0)
     ap.add_argument('--tol', type=float, default=0.05)
-    ap.add_argument('--rt', type=float, default=16.4)
-    ap.add_argument('--rstar', type=float, default=0.677)
+    ap.add_argument('--rt', type=float, default=RT)
+    ap.add_argument('--rstar', type=float, default=R_STAR)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     rows, summ = [], {}
@@ -110,6 +112,9 @@ def main():
             H = np.array([R[e[2]] for e in ed]).T            # rows x bins
             bad = (H < 0).any(axis=1)                         # C-306: pre-c2bfd8a9 overflow rows
             Q = np.array([quantiles(H[i], ed) if not bad[i] else [np.nan] * len(QS) for i in range(len(t))])
+            # R-310: the bins are in units of each row's own dE column; report in tde_star.DE (the TOV star's R*/r_t^2)
+            sc = np.array([dmde_scale(x) for x in R['dE']]) if 'dE' in R else np.full(len(t), dmde_scale(0.677 / 16.4 ** 2))
+            Q = Q * sc[:, None]
             lo = np.array([e[0] for e in ed])
             fb = np.array([H[i][lo < 0].sum() / H[i].sum() if H[i].sum() > 0 and not bad[i] else np.nan
                            for i in range(len(t))])

@@ -20,13 +20,15 @@ Caveat (argued): the runs differ in resolution and configuration unless chosen f
 records dx and t_match so a mixed set is visible.
 
     tde_massloss.py LABEL:BETA:SRC [...] --out DIR [--tmatch 150] [--ttol 30] [--red LABEL=SEG1,SEG2:T_P ...]
-                    [--rt 16.4] [--ref curves.json]
+                    [--rt RT] [--ref curves.json]
 Outputs: DIR/massloss.csv, massloss.png, massloss_summary.json"""
 import argparse, csv, json, os, sys
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -93,7 +95,7 @@ def main():
     ap.add_argument('--ttol', type=float, default=30.0)
     ap.add_argument('--red', nargs='*', default=[], help='LABEL=SEG1,SEG2:T_P (tde_tier1)')
     ap.add_argument('--ref', default=None)
-    ap.add_argument('--rt', type=float, default=16.4)
+    ap.add_argument('--rt', type=float, default=RT)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     red = {}

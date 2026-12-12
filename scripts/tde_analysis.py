@@ -15,13 +15,14 @@ Adding a run: append to RUNS (segments in time order; t_p from the deck/IC; r_p 
 unless given). A run without .red outputs (before proj/tde cd2f3cad) gets only the animation."""
 import argparse, json, os, subprocess, sys
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 R = '/lus/flare/projects/CompactBinaryMerger/tlam/athenak_run/cfc'
 CODE = '/home/tlam/athenak_tde_project/code/results/tde_analysis'
 ANIM = '/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde'
 PY = '/opt/aurora/26.181.0/frameworks/aurora_frameworks-2026.1.0/bin/python3'
-RT = 16.4   # B.1 tidal radius (M_BH = 1)
 
 # name: segments (comma list), t_p, r_p (areal), dx (finest), note
 RUNS = {
@@ -34,6 +35,10 @@ RUNS = {
                           note='R50 from P with the fine hole (amr_level_bh 5) + dual_energy_excision_guard (C-317/C-318); c336 R50 cut at P (mirror R50pre: hst from checkpoints/P, red rows t <= t_p, dumps before P), then c350 A1 (mirror: its deck as parfile.par)'),
     'c353_R66_fine': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c353_R66_fine/shadow/R66pre,/lus/flare/projects/CompactBinaryMerger/tlam/athenak_run/cfc/c353_r66fine/A1', tp=448.25, rp=6.6, dx='1/32',
                           note='R66 rerun from P with the debris-aware fine hole + excision guard (c353, run in the c285 chain); c336 R66 cut at P (mirror R66pre), then c353 A1'),
+    'c356_R66_dx64': dict(segs=f'{R}/c356_deep64/R66H', tp=448.25, rp=6.6, dx='1/64',
+                          note='R66 at 1/64 (32^3) with the excision guard + debris-aware fine hole from t = 0 (c356); in progress to t_p + 50'),
+    'c356_R50_dx64': dict(segs=f'{R}/c356_deep64/R50H', tp=448.9, rp=5.0, dx='1/64',
+                          note='R50 at 1/64 (32^3) with the excision guard + debris-aware fine hole from t = 0 (c356); in progress to t_p + 50'),
     'c327_P18': dict(segs=f'{R}/c327_p18sci/P18S', tp=491.1, rp=18.0, dx='1/32', note='P18 reference (no red outputs; animation only)'),
     'c338_T4a0': dict(segs='/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s1,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s2,/lus/flare/projects/CompactBinaryMerger/tlam/analysis/tde/c338_T4a0/shadow/s3', tp=512.78, rp=49.2, dx='1/32', anim_periapsis=0.0,
                       note='a = 0 twin of Kerr K-033 T4 (V5c flyby, beta 0.33, tilted into x-y), wip/kerr b35/b37; red outputs from s3; no trumpet geodesic overlay'),
@@ -66,6 +71,8 @@ def main():
     for n in names:
         r = RUNS[n]; out = f'{CODE}/{n}'; os.makedirs(out, exist_ok=True)
         ent = dict(r, beta=RT / r['rp'])
+        if not a.anim:   # keep the last animation's record when only the dashboards are refreshed
+            ent.update({k: v for k, v in man.get(n, {}).items() if k.startswith('anim_')})
         if has_red(r['segs']) and not a.skip_dash:
             rc = run([PY, f'{HERE}/tde_red_dashboard.py', r['segs'], '--tp', str(r['tp']), '--label', n, '--out', out], f'{out}/dashboard.log')
             ent['dashboard_rc'] = rc

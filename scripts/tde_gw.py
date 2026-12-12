@@ -24,6 +24,9 @@ import argparse
 import os
 import re
 import numpy as np
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import R_STAR, RT, DE, dmde_scale  # noqa: E402  (R-310: the TOV star)
 
 
 def load(files):
@@ -105,7 +108,7 @@ def main():
     ap.add_argument('--variant', choices=['D', 'S'], default='D', help='Idot from D v (D) or S_i/h (S)')
     ap.add_argument('--qcorr', action='store_true', help='multiply the H-frame moments by M_BH/(M_BH+M*)')
     ap.add_argument('--mstar', type=float, default=7.47e-5)
-    ap.add_argument('--rstar', type=float, default=0.677)
+    ap.add_argument('--rstar', type=float, default=R_STAR)
     ap.add_argument('--beta', type=float, default=None, help='penetration factor r_t/r_p for the spin-up scaling')
     ap.add_argument('--out', default='.')
     a = ap.parse_args()

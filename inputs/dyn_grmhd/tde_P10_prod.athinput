@@ -124,9 +124,10 @@ refinement          = adaptive  # was static -- see header note on the SetNeighb
 max_nmb_per_rank    = 400
 num_levels          = 6         # D2: +1 level (finest dx 1/16 unchanged)
 refinement_interval = 1
-ncycle_check        = 1         # check every cycle -- the star moves far less than
-                                 # one level-4 block-width per cycle (v0=0.1357c *
-                                 # dt~0.03), comfortably fast enough to keep up.
+ncycle_check        = 4         # 2026-12-11 (user: "adopt ncycle_check = 4 in production"; C-333): check every
+                                 # 4 cycles. c364 (P32, t_p+150 -> 200): 1.25x faster (regrid wall 41 -> 28 %),
+                                 # dM/dE, debris K and H_z unchanged to <= 0.15 % (H_z 0.7 %). Was 1 (every
+                                 # cycle; the star moves ~0.004 M per cycle, far below a block width).
 
 <amr_criterion0>
 method = user           # dispatches to TDERefineTracker (dyngr_tov.cpp), enrolled
@@ -327,7 +328,7 @@ dr          = 2e-4      # npoints*dr = 2.0, ~3x the star's own R_*=0.677
 b_norm      = 0.0       # unmagnetized
 pcut        = 1e-6
 magindex    = 1
-star_center_x1 = 0.0  # ~1.83x the tidal radius (r_t=16.4) -- release point
+star_center_x1 = 0.0  # the star sits at the origin (comoving gauge); the hole is released from puncture_x1-3 (R-310: old "1.83 r_t" comment removed)
 star_center_x2 = 0.0     # puncture always fixed at the origin
 star_center_x3 = 0.0
 star_vel_x1 = -0.14145025   # c134: --x0 82 --periapsis 10 --box 128
@@ -336,6 +337,10 @@ star_vel_x3    =  0.0         # scripts/tde_parabolic_orbit_ic.py --x0 30 --peri
 user_hist   = true       # enrolls TOVHistory (rho-max, alpha-min)
 amr_condition   = tde_track   # enrolls TDERefineTracker -- THE feature this
                                 # fixture exists to test.
+amr_bh_debris = true   # 2026-12-09 (R-307(a); user rule 2026-12-07 "keep a fine hole if the debris falls straight into that coarse region"): debris-aware hole floor, defaults (bitwise when not triggered, c351 G2)
+red_hist_rcut = 0      # 2026-12-09 (R-308 item 1): tde_dmde over every included cell (the excision is already masked); captured cells split out (hEcap)
+red_rstar = 0.690799     # 2026-12-09 (R-310 as resolved: R* = the TOV areal surface, `TOV INITIAL DATA`; M* = 7.46932e-5)
+red_rt = 16.403         # r_t = R*(M_BH/M*)^(1/3); tde_dmde bins in dE = R*/r_t^2 = 2.567e-3 (was the default 0.677/16.4^2 = 2.517e-3)
 amr_radius_bh   = 2.0          # fine box around the fixed puncture
 amr_density_frac = 1.0e-2      # debris region: rho > amr_density_frac*rho_max
 amr_level_bh = 3   # coarse hole (user 2026-11-25; was 5): dx 1/4 around the puncture (C-268, C-270c)

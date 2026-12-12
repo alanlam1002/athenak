@@ -304,6 +304,12 @@ int main(int argc, char *argv[]) {
     infile.Close();
     pinput->CheckBlockNames();
   }
+  // C-325: <cfc> puncture_mass is run-time state (the accreted hole mass, outputs/restart.cpp). A -i
+  // deck given with -r overrides the restart's parameters, which reset the hole to the deck's mass at
+  // every chained restart; restore it from the restart's own copy. A command-line value still wins.
+  if (!restart_file.empty() && pinput->DoesParameterExist("cfc", "puncture_mass_rst")) {
+    pinput->SetReal("cfc", "puncture_mass", pinput->GetReal("cfc", "puncture_mass_rst"));
+  }
   pinput->ModifyFromCmdline(argc, argv);
 
   // Dump input parameters and quit if code was run with -n option.

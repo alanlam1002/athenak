@@ -26,25 +26,35 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tde_star import dmde_scale  # noqa: E402  (R-310)
 
 
 def load_red(dirs, var):
-    lab, rows = None, []
+    """all rows of <var>.red over the segment dirs; each '#  [1]=' header line starts a block with its own columns (a binary
+    swap can add columns mid-file, e.g. wip/mass-budget); a column absent from a block is NaN there. Later rows win on
+    duplicate times."""
+    order, rows = [], []          # rows: (time, dict)
+    lab = None
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, f'*.{var}.red'))):
             for l in open(f):
                 if l.startswith('#  [1]'):
                     lab = [m.group(1) for m in re.finditer(r'\[\d+\]=(\S+)', l)]
+                    for k in lab:
+                        if k not in order:
+                            order.append(k)
                 elif not l.startswith('#') and l.strip():
                     v = l.split()
                     if lab and len(v) == len(lab):
-                        rows.append([float(x) for x in v])
+                        rows.append(dict(zip(lab, (float(x) for x in v))))
     if not rows:
         return None
-    A = np.array(rows)
+    A = np.array([[r.get(k, np.nan) for k in order] for r in rows])
     _, i = np.unique(A[::-1, 0], return_index=True)
     A = A[::-1][i]
-    return {k: A[:, j] for j, k in enumerate(lab)}
+    return {k: A[:, j] for j, k in enumerate(order)}
 
 
 def at(R, key, t):
@@ -122,9 +132,9 @@ def main():
         summ['tier1']['drift'] = {k: float(T[k][-1] / T[k][0] - 1) for k in ('M', 'E_Killing', 'L_z')}
     # ---- dmde
     if D is not None:
-        hk = [k for k in D if k.startswith('hE[')]
+        hk = [k for k in D if k.startswith('hE[') or k.startswith('hE(')]   # '(a,b]' = the E < -4 dE wings (bins 91-101); omitted before 2026-12-09
         H1 = np.array([D[k] for k in hk]).T
-        HB = np.array([D[k] for k in D if k.startswith('hEB[')]).T
+        HB = np.array([D[k] for k in D if k.startswith('hEB[') or k.startswith('hEB(')]).T
         bad = (H1 < 0).any(1) | (HB < 0).any(1)
         summ['dmde_rows_dropped_negative'] = int(bad.sum())
         keep = ~bad
@@ -143,11 +153,14 @@ def main():
         summ['dmde_frozen'] = {'window': a.frozen_window, 'tol': a.frozen_tol, 't_first': froz[0] if froz else None,
                                'F_last': float(F[-1]) if len(F) and np.isfinite(F[-1]) else None}
         fig, ax = plt.subplots(1, 4, figsize=(20, 4.6))
+        drawn = []
         for tt in [tp - 50, tp, tp + 50, tp + 100, tp + 150, td[-1]]:
-            if td[0] <= tt <= td[-1]:
+            if td[0] <= tt <= td[-1] and all(abs(tt - d) > 2.5 for d in drawn):   # the last time can coincide with a fixed one
+                drawn.append(tt)
                 n = int(np.argmin(np.abs(td - tt)))
-                ax[0].step(edges[:-1], hn[n] / 0.1, where='post', label=f't-t_p={td[n] - tp:.0f}')
-        ax[0].set_yscale('log'); ax[0].set_ylim(1e-3, 3); ax[0].set_xlabel(r'$E/\Delta E$'); ax[0].set_ylabel(r'$(1/M)dM/d(E/\Delta E)$')
+                sc = dmde_scale(D['dE'][keep][n]) if 'dE' in D else dmde_scale(0.677 / 16.4 ** 2)   # R-310: into tde_star.DE
+                ax[0].step(edges[:-1] * sc, hn[n] / (0.1 * sc), where='post', label=f't-t_p={td[n] - tp:.0f}')
+        ax[0].set_yscale('log'); ax[0].set_ylim(1e-3, 3); ax[0].set_xlabel(r'$E/\Delta E$  ($\Delta E = R_*/r_t^2$, TOV star)'); ax[0].set_ylabel(r'$(1/M)dM/d(E/\Delta E)$')
         ax[0].legend(fontsize=7); ax[0].set_title('dM/dE (in-run, r>=rcut)')
         ax[1].plot(td - tp, F); ax[1].axhline(a.frozen_tol, color='r', ls=':'); ax[1].set_yscale('log')
         ax[1].set_title(f'frozen metric (window {a.frozen_window:.0f} M)'); ax[1].set_xlabel(r'$t-t_p$')
@@ -179,7 +192,9 @@ def main():
         cx, cy = M['H_DX_x'] / M['H_M'], M['H_DX_y'] / M['H_M']
         ax[0].plot(cx, cy); ax[0].plot(0, 0, 'ko'); ax[0].set_aspect('equal'); ax[0].set_title('centroid about the hole (H frame)')
         ax[1].plot(t, M['H_J_S_z'], label='J_z (S)'); ax[1].plot(t, M['H_L_D_z'], label='L_z (D v)'); ax[1].legend(fontsize=8); ax[1].set_title('angular momentum about the hole')
-        ax[2].plot(t, M['L_Jspin_D_z'], label='J_spin (D)'); ax[2].plot(t, M['L_Jspin_S_z'], label='J_spin (S)'); ax[2].legend(fontsize=8); ax[2].set_title('local region (2 M) spin')
+        ax[2].plot(t, M['L_Jspin_D_z'], label='J_spin (D)'); ax[2].plot(t, M['L_Jspin_S_z'], label='J_spin (S)')
+        if 'L_Jspin_Sc_z' in M:
+            ax[2].plot(t, M['L_Jspin_Sc_z'], ls='--', label='J_spin (S, bulk u removed)'); ax[2].legend(fontsize=8); ax[2].set_title('local region (2 M) spin')
         ax[3].plot(t, np.abs(M['L_corr_DY_x']) + 1e-40); ax[3].set_yscale('log'); ax[3].set_title('|residual first moment| (precision)')
         xl(ax[1:]); save(fig, 'moments')
     # ---- ham

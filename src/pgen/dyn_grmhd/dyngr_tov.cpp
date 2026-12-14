@@ -111,6 +111,16 @@ void TDEDebrisSaveResidence(Mesh *pm, ParameterInput *pin);
 void TDEDebrisStageResidence(ParameterInput *pin, bool restart);
 #include "tde_debris_refine.hpp"
 #include "tde_reductions.hpp"
+#include "tde_thick_refine.hpp"
+
+namespace {
+// tde_track's restart hook (set only when amr_bh_debris, amr_abs_cut or amr_thick is on); the
+// first two writes are TDETrackRstSave's, so amr_thick off leaves the saved state as before
+void TDETrackRstSaveAll(Mesh *pm, ParameterInput *pin) {
+  TDETrackRstSave(pm, pin);
+  TDEThickSave(pm, pin);
+}
+}  // namespace
 
 namespace {
 struct TOVParams {
@@ -1079,10 +1089,13 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                 << "be >= amr_abs_rho*amr_deref_frac/amr_density_frac" << std::endl;
       std::exit(EXIT_FAILURE);
     }
-    if (tde_deb.bhdeb || tde_abs.on) {
-      user_rst_save_func = &TDETrackRstSave;
+    // amr_thick (R-321): the per-block thickness criterion; read only when the key exists
+    TDEThickReadParams(pin);
+    if (tde_deb.bhdeb || tde_abs.on || tde_thk.on) {
+      user_rst_save_func = &TDETrackRstSaveAll;
       TDEBhDebStage(pin, restart);
       TDEAbsCutStage(pin, restart);
+      TDEThickStage(pin, restart);
     }
   } else if (amr_cond == "tde_debris") {
     // BH box (shared with tde_track) and, for amr_dryrun, tde_track's own debris cut
@@ -1587,6 +1600,11 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
   auto block_rho_max_h = Kokkos::create_mirror_view(block_rho_max);
   Kokkos::deep_copy(block_rho_max_h, block_rho_max);
 
+  // amr_thick (R-321; tde_thick_refine.hpp): the per-block thickness wants (collective: every
+  // rank calls it at every check; a no-op when off). Its base is the finest debris level.
+  TDEThickUpdate(pmesh, (tde_ref.lev_debris_fine >= 0) ? tde_ref.lev_debris_fine :
+                 tde_ref.lev_debris, block_rho_max, block_rho_max_h);
+
   // puncture position (moves on the grid with <cfc> puncture_moving; Phase 2 M1)
   Real xbh[3] = {0.0, 0.0, 0.0};
   if (pmbp->pcfc != nullptr) { pmbp->pcfc->BHPosition(pmbp->pmesh->time, xbh); }
@@ -1709,6 +1727,7 @@ void TDERefineTracker(MeshBlockPack *pmbp) {
     }
     if (deb_hot) { want = std::max(want, tde_ref.lev_debris); }
     if (fin_hot) { want = std::max(want, tde_ref.lev_debris_fine); }
+    if (tde_thk.on) { want = std::max(want, TDEThickWant(m)); }
     if (tde_ref.pin_level >= 0 && x1min < tde_ref.pin_box && x1max > -tde_ref.pin_box &&
         x2min < tde_ref.pin_box && x2max > -tde_ref.pin_box &&
         x3min < tde_ref.pin_box && x3max > -tde_ref.pin_box) {

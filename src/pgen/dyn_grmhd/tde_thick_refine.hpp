@@ -27,7 +27,8 @@
 //     wants >= W_B. total = max(own, buffer).
 //  3. hold: t_last(block) = the latest check time at which total >= level > base (a global map
 //     keyed by (lx1, lx2, lx3, logical level), identical on all ranks: the keys updated at a
-//     check are gathered). effective = max(total, level) while t - t_last < hold, else total.
+//     check are gathered); a block with total > level also stamps its 8 children (inherited
+//     t_last). effective = max(total, level) while t - t_last < hold, else total.
 //  4. guard: n_total = #blocks with level > base and effective >= level (exact integer sum);
 //     > amr_thick_max_blocks (> 0) -> the criterion is off for good (restart state).
 // The tracker takes want = max(want, effective); its logic, the 2:1 cascade, etc. unchanged.
@@ -338,6 +339,14 @@ void TDEThickUpdate(Mesh *pm, const int base, const DvceArray1D<Real> &bmax, con
     const int level = ll.level - root;
     if (level > base && total[m] >= level) {
       keys.insert(keys.end(), {ll.lx1, ll.lx2, ll.lx3, ll.level});
+    }
+    // a raise: the 8 children inherit this check's t_last (held from creation, so a child
+    // whose own estimate differs from the parent's cannot derefine and flip-flop)
+    if (total[m] > level && level + 1 > base) {
+      for (int c = 0; c < 8; ++c) {
+        keys.insert(keys.end(), {2*ll.lx1 + (c & 1), 2*ll.lx2 + ((c >> 1) & 1),
+                                 2*ll.lx3 + ((c >> 2) & 1), ll.level + 1});
+      }
     }
   }
   std::vector<int> allkeys;

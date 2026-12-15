@@ -63,6 +63,34 @@ enum {kFlagSolved = 1, kFlagFallback = 2, kFlagFailed = 4};
 enum {kPReason = 0, kPFlags = 1, kPIter = 2, kPWIL = 3, kPILErr = 4, kPWSol = 5,
       kPE = 6, kNPST = 9};
 enum {kPEdgeAvg = 0, kPEdgeSlope = 1, kPEdgeFull = 2, kNPEDGE = 9};
+// Error-policy diagnostic (resistive_errdiag.cpp; <mhd> resistive_errdiag_dt > 0, single
+// rank, output only). Per active cell, accumulated since the last dump: implicit-solve
+// outcome counts (kE*), c2p outcome counts, conserved corrections (u0 change x dV); last
+// c2p call: code bits, solver bits, p2c residuals |dD|, |dS|_g, |dtau| with E_split and
+// E_avg, scales (tau + D of u0; fluid D + tau), W, b^2/(rho h), E^2 - B^2, E.B, B^2.
+enum {kESolve = 0, kEConv, kERetry, kECont, kEPrestep, kEFloor, kEFA, kEFARej, kEBlend,
+      kEIL, kEILFloor, kEFailed, kEKeep, kEFallback,
+      kEC2P, kEErr, kEConsFloor, kEPrimFloor, kECeil, kEKeepst, kEErrNoCons, kEExc,
+      kEDD, kEDS, kEDT = kEDS + 3,
+      kECode, kESBits, kEPS, kEPA = kEPS + 3, kEEtot = kEPA + 3, kEFsc,
+      kEW, kESigb, kEE2B2, kEEdB, kEB2, kNED};
+// c2p code bits (kECode)
+enum {kECKeepst = 1, kECErr = 2, kECConsFloor = 4, kECPrimFloor = 8, kECCeil = 16,
+      kECExcised = 32};
+// global per-call accumulators: per p2c class (kGN classes x kGStat), then per class the
+// log10(|dtau|/fluid scale) histogram (E_split), then corrections and counts
+enum {kGNormal = 0, kGOver = 1, kGKeepFA = 2, kGKeepIL = 3, kGKeepOther = 4, kGErr = 5,
+      kGN = 6};
+enum {kGSn = 0, kGSvol, kGSdD, kGSdS, kGSdT, kGSdTa, kGSmTe, kGSmT, kGSmD, kGSmS, kGSmTa,
+      kGSmSa, kGStat};
+enum {kGHBins = 20};
+enum {kGCFloor = 0, kGCCeil = 1, kGCExc = 2, kGCN = 3};
+enum {kGCn = 0, kGCdD, kGCdS, kGCdT = kGCdS + 3, kGCStat};
+enum {kGOffHist = kGN*kGStat, kGOffCorr = kGOffHist + kGN*kGHBins,
+      kGOffCnt = kGOffCorr + kGCN*kGCStat};
+enum {kGCntErr = 0, kGCntErrNoCons, kGCntErrOver, kGCntKeepst, kGCntPrimFloor, kGCntD,
+      kGCntT, kGCntN};
+enum {kNEDG = kGOffCnt + kGCntN};
 
 class ResistiveDynGR {
  public:
@@ -136,6 +164,13 @@ class ResistiveDynGR {
   DvceArray5D<Real> pst;    // (nmb, kNPST, n3, n2, n1)
   DvceArray5D<Real> pedge;  // (nmb, 3*kk + part, n3+1, n2+1, n1+1)
   bool Probing() const;
+  // error-policy diagnostic (resistive_errdiag.cpp), off unless resistive_errdiag_dt > 0
+  Real ed_dt = 0.0, ed_next = 0.0;
+  int ed_ndump = 0;
+  bool ed_header = false;
+  DvceArray5D<Real> ed;   // (nmb, kNED, n3, n2, n1)
+  DvceArray1D<Real> edg;  // (kNEDG)
+  bool EDOn() const { return ed_dt > 0.0; }
 
   // Separate boundary objects, one per E~ exchange round within a stage (each owns its
   // own MPI communicators and buffers): explicit round (+ h* edge sync), post-implicit

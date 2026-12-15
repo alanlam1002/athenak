@@ -11,8 +11,10 @@
 //!        dyngr policies.
 
 #include <cmath>
+#include <cstdio>
 #include <iostream>
 #include <limits>
+#include <string>
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -410,6 +412,7 @@ template<class EOSPolicy, class ErrorPolicy>
 TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2PPre(Driver *d, int stage) {
   if (stage == 1) {
     ResistiveC2P(false, 0);
+    if (presist->EDOn()) ResistiveErrDiag(0, false);
     // S3-Q checkpoint after PR stage 2 (the last pre-implicit solve)
     if (presist->qc_mode == 2) presist->QCCheck(d, 2, false);
   }
@@ -467,6 +470,7 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveConToPrim(Driver *d, int
     if (presist->params.Offset()) presist->ExchangeDoffBlocking();
   }
   ResistiveC2P(stage > 0, (stage > 0) ? stage : -1);
+  if (stage > 0 && presist->EDOn()) ResistiveErrDiag(stage, stage == d->nexp_stages);
   if (stage == 0) presist->RestoreRestartPrims();
   if (presist->Probing()) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, stage, "C");
@@ -798,6 +802,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
   auto pst = presist->pst;
   const bool excise = presist->excise;
   auto exc = presist->exc;
+  const bool edon = presist->EDOn();
+  auto ed_ = presist->ed;
 
   par_for("resist_impl_cell", DevExeSpace(), 0, nmb1, 0, n3-1, 0, n2-1, 0, n1-1,
   KOKKOS_LAMBDA(int m, int k, int j, int i) {
@@ -901,6 +907,30 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver *pdriver,
       if (res.il) hist.Add(bs, bm, resistive::kHIL);
       if (res.il_floor) hist.Add(bs, bm, resistive::kHILFloor);
       if (res.keep) hist.Add(bs, bm, resistive::kHKeep);
+      if (edon) {
+        // error-policy diagnostic (output only)
+        ed_(m, resistive::kESolve, k, j, i) += 1.0;
+        if (res.converged) ed_(m, resistive::kEConv, k, j, i) += 1.0;
+        if (res.retry) ed_(m, resistive::kERetry, k, j, i) += 1.0;
+        if (res.continued) ed_(m, resistive::kECont, k, j, i) += 1.0;
+        if (res.prestep_inadmissible) ed_(m, resistive::kEPrestep, k, j, i) += 1.0;
+        if (res.floor) ed_(m, resistive::kEFloor, k, j, i) += 1.0;
+        if (res.fa) ed_(m, resistive::kEFA, k, j, i) += 1.0;
+        if (res.fa_reject) ed_(m, resistive::kEFARej, k, j, i) += 1.0;
+        if (res.blend) ed_(m, resistive::kEBlend, k, j, i) += 1.0;
+        if (res.il) ed_(m, resistive::kEIL, k, j, i) += 1.0;
+        if (res.il_floor) ed_(m, resistive::kEILFloor, k, j, i) += 1.0;
+        if (res.failed) ed_(m, resistive::kEFailed, k, j, i) += 1.0;
+        if (res.keep) ed_(m, resistive::kEKeep, k, j, i) += 1.0;
+        if (res.fallback) ed_(m, resistive::kEFallback, k, j, i) += 1.0;
+        ed_(m, resistive::kESBits, k, j, i) = static_cast<Real>(
+            (res.converged ? 1 : 0) | (res.fallback ? 2 : 0) | (res.failed ? 4 : 0) |
+            (res.floor ? 8 : 0) | (res.retry ? 16 : 0) |
+            (res.prestep_inadmissible ? 32 : 0) | (res.continued ? 64 : 0) |
+            (res.fa ? 128 : 0) | (res.fa_reject ? 256 : 0) | (res.blend ? 512 : 0) |
+            (res.il ? 1024 : 0) | (res.il_floor ? 2048 : 0) | (res.keep ? 4096 : 0) |
+            (res.reason << 13));
+      }
       if (res.fa_deficit >= 0.0) plog.Add(resistive::kLogFADeficit, bm, res.fa_deficit);
       if (dorfail && res.reason != resistive::kReasonNone) {
         int rb = 0;
@@ -1211,6 +1241,11 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
   const Real dexc = excise ? pmy_pack->pcoord->coord_data.dexcise : 0.0;
   const Real texc = excise ? pmy_pack->pcoord->coord_data.texcise : 0.0;
 
+  // error-policy diagnostic (output only): c2p outcome counts and conserved corrections
+  const bool edon = presist->EDOn() && pstage >= 0;
+  auto ed_ = presist->ed;
+  auto edg_ = presist->edg;
+
   int nerr = 0;
   Kokkos::parallel_reduce("resist_c2p", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmb*nkji),
   KOKKOS_LAMBDA(const int idx, int &sumerr) {
@@ -1254,6 +1289,18 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
       flag = static_cast<int>(cw(m, resistive::kWF, k, j, i));
       cw(m, resistive::kWF, k, j, i) = 0.0;
     }
+    const bool edact = edon && i >= is && i <= ie && j >= js && j <= je && k >= ks &&
+                       k <= ke;
+    const Real edv = edact ? mbsize.d_view(m).dx1*(multi_d ? mbsize.d_view(m).dx2 : 1.0)*
+                             (three_d ? mbsize.d_view(m).dx3 : 1.0) : 0.0;
+    Real edold[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    if (edact) {
+      edold[0] = u0_(m, IDN, k, j, i);
+      edold[1] = u0_(m, IM1, k, j, i);
+      edold[2] = u0_(m, IM2, k, j, i);
+      edold[3] = u0_(m, IM3, k, j, i);
+      edold[4] = u0_(m, IEN, k, j, i);
+    }
     if (excise && exc(m, k, j, i) == 1) {
       prim[PRH] = dexc/mb;
       prim[PTM] = texc;
@@ -1278,6 +1325,18 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
       u0_(m, IM3, k, j, i) = (cons[CSZ] + s_em[2])*sg;
       u0_(m, IEN, k, j, i) = (cons[CTA] + e_em)*sg;
       for (int n = 0; n < nscal; ++n) u0_(m, nmhd + n, k, j, i) = cons[CYD + n]*sg;
+      if (edact) {
+        ed_(m, resistive::kEExc, k, j, i) += 1.0;
+        ed_(m, resistive::kECode, k, j, i) = resistive::kECExcised;
+        const int o = resistive::kGOffCorr + resistive::kGCExc*resistive::kGCStat;
+        Kokkos::atomic_add(&edg_(o + resistive::kGCn), 1.0);
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdD), (u0_(m, IDN, k, j, i) - edold[0])*edv);
+        for (int a = 0; a < 3; ++a) {
+          Kokkos::atomic_add(&edg_(o + resistive::kGCdS + a),
+                             (u0_(m, IM1 + a, k, j, i) - edold[1 + a])*edv);
+        }
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdT), (u0_(m, IEN, k, j, i) - edold[4])*edv);
+      }
       return;
     }
     const bool solved = (flag & resistive::kFlagSolved) != 0;
@@ -1361,10 +1420,224 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
       u0_(m, IEN, k, j, i) = (cons[CTA] + e_em)*sg;
       for (int n = 0; n < nscal; ++n) u0_(m, nmhd + n, k, j, i) = cons[CYD + n]*sg;
     }
+    if (edact) {
+      const bool err = (res.error != Primitive::Error::SUCCESS);
+      const bool over = res.cons_floor || res.cons_adjusted;
+      ed_(m, resistive::kEC2P, k, j, i) += 1.0;
+      ed_(m, resistive::kECode, k, j, i) = static_cast<Real>(
+          (keepst ? resistive::kECKeepst : 0) | (err ? resistive::kECErr : 0) |
+          (res.cons_floor ? resistive::kECConsFloor : 0) |
+          (res.prim_floor ? resistive::kECPrimFloor : 0) |
+          (ceil_on ? resistive::kECCeil : 0));
+      if (err) ed_(m, resistive::kEErr, k, j, i) += 1.0;
+      if (res.cons_floor) ed_(m, resistive::kEConsFloor, k, j, i) += 1.0;
+      if (res.prim_floor) ed_(m, resistive::kEPrimFloor, k, j, i) += 1.0;
+      if (ceil_on) ed_(m, resistive::kECeil, k, j, i) += 1.0;
+      if (keepst) ed_(m, resistive::kEKeepst, k, j, i) += 1.0;
+      if (err && !over) ed_(m, resistive::kEErrNoCons, k, j, i) += 1.0;
+      const int oc = resistive::kGOffCnt;
+      if (err) Kokkos::atomic_add(&edg_(oc + resistive::kGCntErr), 1.0);
+      if (err && !over) Kokkos::atomic_add(&edg_(oc + resistive::kGCntErrNoCons), 1.0);
+      if (err && over) Kokkos::atomic_add(&edg_(oc + resistive::kGCntErrOver), 1.0);
+      if (keepst) Kokkos::atomic_add(&edg_(oc + resistive::kGCntKeepst), 1.0);
+      if (res.prim_floor) Kokkos::atomic_add(&edg_(oc + resistive::kGCntPrimFloor), 1.0);
+      if (over) {
+        const Real dd = (u0_(m, IDN, k, j, i) - edold[0])*edv;
+        const Real dt = (u0_(m, IEN, k, j, i) - edold[4])*edv;
+        ed_(m, resistive::kEDD, k, j, i) += dd;
+        ed_(m, resistive::kEDT, k, j, i) += dt;
+        const int o = resistive::kGOffCorr +
+                      (ceil_on ? resistive::kGCCeil : resistive::kGCFloor)*resistive::kGCStat;
+        Kokkos::atomic_add(&edg_(o + resistive::kGCn), 1.0);
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdD), dd);
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdT), dt);
+        for (int a = 0; a < 3; ++a) {
+          const Real ds = (u0_(m, IM1 + a, k, j, i) - edold[1 + a])*edv;
+          ed_(m, resistive::kEDS + a, k, j, i) += ds;
+          Kokkos::atomic_add(&edg_(o + resistive::kGCdS + a), ds);
+        }
+      }
+    }
   }, Kokkos::Sum<int>(nerr));
   if (nerr > 0) {
     std::cout << "### WARNING: resistive c2p failed in " << nerr << " cells on rank "
               << global_variable::my_rank << std::endl;
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! Error-policy diagnostic (<mhd> resistive_errdiag_dt > 0; output only, single rank).
+//! After a c2p call (pstage 0: the pre-implicit c2p, else the explicit stage): rebuild
+//! (D, S_i, tau) from the accepted primitives (w0, temperature) with the fluid PrimToCon
+//! (B = 0) plus EMParts with E_split = FaceAvg(E~)/sqrt(gamma) + dE_c and with
+//! E_avg = FaceAvg(E~)/sqrt(gamma), compare with the stored u0 (active, non-excised
+//! cells), classify by the c2p/solver outcome, and append one row of global accumulators
+//! to <basename>.errdiag.txt. After the last stage of a step at t >= the next dump time,
+//! write <basename>.probe.c<cycle>.s<stage>.ED.bin (u0, w0, temperature, the per-cell
+//! diagnostic ed, E~ and B faces) and restart the per-cell accumulation.
+
+template<class EOSPolicy, class ErrorPolicy>
+void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(const int pstage,
+                                                          const bool last) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int nmb1 = pmy_pack->nmb_thispack - 1;
+  const int nscal = pmy_pack->pmhd->nscalars;
+  const int nmhd = pmy_pack->pmhd->nmhd;
+  auto &ps_ = eos.ps;
+  const Real mb = ps_.GetEOS().GetBaryonMass();
+  auto adm = pmy_pack->padm->adm;
+  auto w0_ = pmy_pack->pmhd->w0;
+  auto u0_ = pmy_pack->pmhd->u0;
+  auto temp_ = temperature;
+  DvceFaceFld4D<Real> bf = pmy_pack->pmhd->b0;
+  DvceFaceFld4D<Real> ef = presist->e0;
+  const bool doffon = presist->params.Offset();
+  auto doff_ = presist->doff;
+  auto ed_ = presist->ed;
+  auto edg_ = presist->edg;
+  auto &mbsize = pmy_pack->pmb->mb_size;
+  const bool multi_d = (indcs.nx2 > 1), three_d = (indcs.nx3 > 1);
+  const bool excise = presist->excise;
+  auto exc = presist->exc;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, ks = indcs.ks;
+  const int je = (indcs.nx2 > 1) ? indcs.je : js;
+  const int ke = (indcs.nx3 > 1) ? indcs.ke : ks;
+  par_for("resist_errdiag", DevExeSpace(), 0, nmb1, ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    namespace rs = resistive;
+    const Real dv = mbsize.d_view(m).dx1*(multi_d ? mbsize.d_view(m).dx2 : 1.0)*
+                    (three_d ? mbsize.d_view(m).dx3 : 1.0);
+    if (excise && exc(m, k, j, i) == 1) return;
+    Kokkos::atomic_add(&edg_(rs::kGOffCnt + rs::kGCntD), u0_(m, IDN, k, j, i)*dv);
+    Kokkos::atomic_add(&edg_(rs::kGOffCnt + rs::kGCntT), u0_(m, IEN, k, j, i)*dv);
+    rs::PointMetric pm;
+    rs::LoadMetric(adm, m, k, j, i, pm);
+    const Real sg = rs::SqrtDet(pm.g);
+    const Real isg = 1.0/sg;
+    Real gu[NSPMETRIC];
+    rs::MetricInverse(pm.g, gu);
+    Real g[NSPMETRIC];
+    for (int n = 0; n < NSPMETRIC; ++n) g[n] = pm.g[n];
+    Real prim[NPRIM], cf[NCONS];
+    for (int n = 0; n < NPRIM; ++n) prim[n] = 0.0;
+    for (int n = 0; n < NCONS; ++n) cf[n] = 0.0;
+    prim[PRH] = w0_(m, IDN, k, j, i)/mb;
+    prim[PVX] = w0_(m, IVX, k, j, i);
+    prim[PVY] = w0_(m, IVY, k, j, i);
+    prim[PVZ] = w0_(m, IVZ, k, j, i);
+    prim[PPR] = w0_(m, IPR, k, j, i);
+    prim[PTM] = temp_(m, 0, k, j, i);
+    for (int n = 0; n < nscal; ++n) prim[PYF + n] = w0_(m, nmhd + n, k, j, i);
+    Real bz[NMAG] = {0.0, 0.0, 0.0};
+    ps_.PrimToCon(prim, cf, bz, g);
+    Real B[3], Ea[3], Es[3];
+    for (int a = 0; a < 3; ++a) {
+      B[a] = FaceAvg(bf, a, m, k, j, i)*isg;
+      Ea[a] = FaceAvg(ef, a, m, k, j, i)*isg;
+      Es[a] = doffon ? Ea[a] + doff_(m, a, k, j, i) : Ea[a];
+    }
+    const Real ud = u0_(m, IDN, k, j, i)*isg, ut = u0_(m, IEN, k, j, i)*isg;
+    const Real us[3] = {u0_(m, IM1, k, j, i)*isg, u0_(m, IM2, k, j, i)*isg,
+                        u0_(m, IM3, k, j, i)*isg};
+    Real dsp[3], dav[3], dS[3];
+    for (int v = 0; v < 2; ++v) {
+      Real s_em[3], e_em;
+      rs::EMParts(pm.g, sg, v == 0 ? Es : Ea, B, s_em, e_em);
+      for (int a = 0; a < 3; ++a) dS[a] = us[a] - (cf[CSX + a] + s_em[a]);
+      Real *o = (v == 0) ? dsp : dav;
+      o[0] = fabs(ud - cf[CDN]);
+      o[1] = sqrt(fmax(rs::Dot(gu, dS, dS), 0.0));
+      o[2] = fabs(ut - (cf[CTA] + e_em));
+    }
+    const Real etot = fabs(ut + ud);
+    const Real fsc = fabs(cf[CDN]) + fabs(cf[CTA]);
+    for (int a = 0; a < 3; ++a) {
+      ed_(m, rs::kEPS + a, k, j, i) = dsp[a];
+      ed_(m, rs::kEPA + a, k, j, i) = dav[a];
+    }
+    ed_(m, rs::kEEtot, k, j, i) = etot;
+    ed_(m, rs::kEFsc, k, j, i) = fsc;
+    const Real u[3] = {prim[PVX], prim[PVY], prim[PVZ]};
+    const Real rho = prim[PRH]*mb;
+    const Real rhoh = rho*ps_.GetEOS().GetEnthalpy(prim[PRH], prim[PTM], &prim[PYF]);
+    const Real b2 = rs::Dot(pm.g, B, B);
+    ed_(m, rs::kEW, k, j, i) = sqrt(1.0 + rs::Dot(pm.g, u, u));
+    ed_(m, rs::kESigb, k, j, i) = rs::ComovingB2(pm.g, sg, u, Es, B)/rhoh;
+    ed_(m, rs::kEE2B2, k, j, i) = rs::Dot(pm.g, Es, Es) - b2;
+    ed_(m, rs::kEEdB, k, j, i) = rs::Dot(pm.g, Es, B);
+    ed_(m, rs::kEB2, k, j, i) = b2;
+    const int code = static_cast<int>(ed_(m, rs::kECode, k, j, i));
+    const int sb = static_cast<int>(ed_(m, rs::kESBits, k, j, i));
+    int c = rs::kGNormal;
+    if (code & rs::kECKeepst) {
+      c = (sb & 128) ? rs::kGKeepFA : ((sb & (512 | 1024)) ? rs::kGKeepIL : rs::kGKeepOther);
+    } else if (code & (rs::kECConsFloor | rs::kECCeil)) {
+      c = rs::kGOver;
+    } else if (code & rs::kECErr) {
+      c = rs::kGErr;
+    }
+    const int o = c*rs::kGStat;
+    const Real ifs = (fsc > 0.0) ? 1.0/fsc : 0.0;
+    Kokkos::atomic_add(&edg_(o + rs::kGSn), 1.0);
+    Kokkos::atomic_add(&edg_(o + rs::kGSvol), dv);
+    Kokkos::atomic_add(&edg_(o + rs::kGSdD), dsp[0]*sg*dv);
+    Kokkos::atomic_add(&edg_(o + rs::kGSdS), dsp[1]*sg*dv);
+    Kokkos::atomic_add(&edg_(o + rs::kGSdT), dsp[2]*sg*dv);
+    Kokkos::atomic_add(&edg_(o + rs::kGSdTa), dav[2]*sg*dv);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmTe), (etot > 0.0) ? dsp[2]/etot : 0.0);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmT), dsp[2]*ifs);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmD), dsp[0]*ifs);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmS), dsp[1]*ifs);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmTa), dav[2]*ifs);
+    Kokkos::atomic_max(&edg_(o + rs::kGSmSa), dav[1]*ifs);
+    const Real rel = dsp[2]*ifs;
+    int hb = 0;
+    if (rel > 0.0) {
+      hb = static_cast<int>(floor(log10(rel))) + 17;
+      hb = (hb < 0) ? 0 : ((hb > rs::kGHBins - 1) ? rs::kGHBins - 1 : hb);
+    }
+    Kokkos::atomic_add(&edg_(rs::kGOffHist + c*rs::kGHBins + hb), 1.0);
+  });
+  // one row of global accumulators, then reset them
+  Mesh *pmesh = pmy_pack->pmesh;
+  auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), edg_);
+  const std::string fn = presist->probe_base + ".errdiag.txt";
+  FILE *fp = std::fopen(fn.c_str(), presist->ed_header ? "a" : "w");
+  if (fp == nullptr) {
+    std::cout << "### FATAL ERROR: cannot open " << fn << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (!presist->ed_header) {
+    std::fprintf(fp, "# resistive_errdiag: time cycle pstage, then %d accumulators: "
+                 "[class 0-5 (normal, overwritten, keep FA, keep blend/IL, keep other, "
+                 "c2p error) x (n vol sum|dD|dV sum|dS|dV sum|dtau|dV sum|dtau_avg|dV "
+                 "max|dtau|/(tau+D) max|dtau|/F max|dD|/F max|dS|/F max|dtau_avg|/F "
+                 "max|dS_avg|/F)] [class x %d bins of log10(|dtau|/F) + 17] "
+                 "[floor, ceiling, excision x (n dD dS1 dS2 dS3 dtau), signed, x dV] "
+                 "[c2p err, err w/o cons write, err with cons write, keepst, prim_floor, "
+                 "sum D dV, sum tau dV (non-excised)]; F = fluid D + |tau|\n",
+                 static_cast<int>(resistive::kNEDG), static_cast<int>(resistive::kGHBins));
+    presist->ed_header = true;
+  }
+  std::fprintf(fp, "%.16e %d %d", pmesh->time, pmesh->ncycle, pstage);
+  for (int n = 0; n < resistive::kNEDG; ++n) std::fprintf(fp, " %.9e", h(n));
+  std::fprintf(fp, "\n");
+  if (std::fclose(fp) != 0) {
+    std::cout << "### FATAL ERROR: cannot write " << fn << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  Kokkos::deep_copy(edg_, 0.0);
+  if (last && pmesh->time + pmesh->dt >= presist->ed_next) {
+    resistive::ProbeFile f(presist->probe_base, pmy_pack, pstage, "ED");
+    f.Add("u0", u0_);
+    f.Add("w0", w0_);
+    f.Add("temp", temp_);
+    f.Add("ed", ed_);
+    ProbeFace(&f, "e", ef);
+    ProbeFace(&f, "b", bf);
+    if (doffon) f.Add("doff", doff_);
+    Kokkos::deep_copy(ed_, 0.0);
+    while (presist->ed_next <= pmesh->time + pmesh->dt) presist->ed_next += presist->ed_dt;
   }
 }
 
@@ -1453,6 +1726,7 @@ template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitCell(Driver*,
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveImplicitFace(Driver*, int); \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveD4Split(); \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(bool, int); \
+template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(int, bool); \
 template void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistivePrimToCon(int, int, int, int, \
                                                                      int, int);
 

@@ -174,6 +174,7 @@ class DynGRMHDPS : public DynGRMHD {
   void ResistiveImplicitFace(Driver *d, int estage);
   void ResistiveD4Split();
   void ResistiveC2P(bool record = false, int pstage = -1);
+  void ResistiveErrDiag(int pstage, bool last);
   void ResistivePrimToCon(int is, int ie, int js, int je, int ks, int ke);
 };
 

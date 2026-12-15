@@ -148,6 +148,20 @@ ResistiveDynGR::ResistiveDynGR(MeshBlockPack *pp, ParameterInput *pin) :
     Kokkos::realloc(pst, nmb, kNPST, n3, n2, n1);
     Kokkos::realloc(pedge, nmb, kNPEDGE, n3+1, n2+1, n1+1);
   }
+  // error-policy diagnostic: read without adding the key (default output unchanged)
+  if (pin->DoesParameterExist("mhd", "resistive_errdiag_dt")) {
+    ed_dt = pin->GetReal("mhd", "resistive_errdiag_dt");
+    if (ed_dt > 0.0) {
+      if (global_variable::nranks != 1) {
+        std::cout << "### FATAL ERROR: <mhd> resistive_errdiag_dt needs a single MPI rank"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      Kokkos::realloc(ed, nmb, kNED, n3, n2, n1);
+      Kokkos::realloc(edg, kNEDG);
+      ed_next = pp->pmesh->time;
+    }
+  }
   if (params.freeze_background) {
     if (pp->pmesh->adaptive) {
       std::cout << "### FATAL ERROR: <mhd> resistive_freeze_background is not "

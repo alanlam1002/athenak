@@ -73,7 +73,11 @@ enum {kESolve = 0, kEConv, kERetry, kECont, kEPrestep, kEFloor, kEFA, kEFARej, k
       kEC2P, kEErr, kEConsFloor, kEPrimFloor, kECeil, kEKeepst, kEErrNoCons, kEExc,
       kEDD, kEDS, kEDT = kEDS + 3,
       kECode, kESBits, kEPS, kEPA = kEPS + 3, kEEtot = kEPA + 3, kEFsc,
-      kEW, kESigb, kEE2B2, kEEdB, kEB2, kNED};
+      kEW, kESigb, kEE2B2, kEEdB, kEB2,
+      // maxima over the interval's c2p calls: |dtau|/F and |dtau|/(tau + D) (E_split),
+      // over keepst calls and over all calls; keepst |dtau|/F with E_avg; keepst sum
+      // |dtau| sqrt(gamma) dV
+      kEKmT, kEKmE, kEKmTa, kEKsT, kEAmT, kEAmE, kNED};
 // c2p code bits (kECode)
 enum {kECKeepst = 1, kECErr = 2, kECConsFloor = 4, kECPrimFloor = 8, kECCeil = 16,
       kECExcised = 32};

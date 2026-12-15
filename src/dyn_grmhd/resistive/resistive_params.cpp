@@ -36,7 +36,7 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
     "resistive_fail_reason_cycles", "resistive_dup_diag", "resistive_rexcise",
-    "resistive_qcheck", "resistive_qcheck_nan_cycle"};
+    "resistive_qcheck", "resistive_qcheck_nan_cycle", "resistive_exc_flux"};
   return keys;
 }
 
@@ -113,6 +113,16 @@ ResistiveParams ParseResistiveParams(ParameterInput *pin, const std::string &blo
   } else {
     Fatal(__LINE__, "<" + block + "> resistive_charge_flux = '" + cflux +
           "' not recognised; use upwind|rusanov");
+  }
+
+  if (pin->DoesParameterExist(block, "resistive_exc_flux")) {
+    const std::string xf = pin->GetString(block, "resistive_exc_flux");
+    if (xf == "active") {
+      rp.exc_flux_active = true;
+    } else if (xf != "both") {
+      Fatal(__LINE__, "<" + block + "> resistive_exc_flux = '" + xf +
+            "' not recognised; use both|active");
+    }
   }
 
   std::string fb = pin->GetOrAddString(block, "resistive_newton_fallback", "blend");

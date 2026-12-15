@@ -550,6 +550,7 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
   const bool rusanov = (presist->params.charge_flux == resistive::ChargeFlux::rusanov);
   const bool mhllc = (presist->params.rsolver == resistive::RSolver::mhllc);
   const bool excise = presist->excise;
+  const bool xactive = excise && presist->params.exc_flux_active;
   auto exc = presist->exc;
   if (presist->Probing()) {
     resistive::ProbeFile f(presist->probe_base, pmy_pack, stage, "F");
@@ -606,6 +607,17 @@ TaskStatus DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveFluxes(Driver *pdriver,
         const Real qrr = emc_(m, n, cRR[2], cRR[1], cRR[0]);
         eml[n] = xd ? ql : ql + 0.5*resistive::VanLeerSlope(ql - qll, qr - ql);
         emr[n] = xd ? qr : qr - 0.5*resistive::VanLeerSlope(qr - ql, qrr - qr);
+      }
+      if (xactive && xd) {
+        const bool xl = exc(m, cL[2], cL[1], cL[0]) == 1;
+        const bool xr = exc(m, cR[2], cR[1], cR[0]) == 1;
+        if (xl && !xr) {
+          for (int n = 0; n < nw; ++n) wl[n] = wr[n];
+          for (int n = 0; n < 6; ++n) eml[n] = emr[n];
+        } else if (xr && !xl) {
+          for (int n = 0; n < nw; ++n) wr[n] = wl[n];
+          for (int n = 0; n < 6; ++n) emr[n] = eml[n];
+        }
       }
       // face-normal E and B are the staggered face values
       Real en, bn;
@@ -1581,6 +1593,15 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(const int pstage,
     }
     const int o = c*rs::kGStat;
     const Real ifs = (fsc > 0.0) ? 1.0/fsc : 0.0;
+    const Real iet = (etot > 0.0) ? 1.0/etot : 0.0;
+    ed_(m, rs::kEAmT, k, j, i) = fmax(ed_(m, rs::kEAmT, k, j, i), dsp[2]*ifs);
+    ed_(m, rs::kEAmE, k, j, i) = fmax(ed_(m, rs::kEAmE, k, j, i), dsp[2]*iet);
+    if (code & rs::kECKeepst) {
+      ed_(m, rs::kEKmT, k, j, i) = fmax(ed_(m, rs::kEKmT, k, j, i), dsp[2]*ifs);
+      ed_(m, rs::kEKmE, k, j, i) = fmax(ed_(m, rs::kEKmE, k, j, i), dsp[2]*iet);
+      ed_(m, rs::kEKmTa, k, j, i) = fmax(ed_(m, rs::kEKmTa, k, j, i), dav[2]*ifs);
+      ed_(m, rs::kEKsT, k, j, i) += dsp[2]*sg*dv;
+    }
     Kokkos::atomic_add(&edg_(o + rs::kGSn), 1.0);
     Kokkos::atomic_add(&edg_(o + rs::kGSvol), dv);
     Kokkos::atomic_add(&edg_(o + rs::kGSdD), dsp[0]*sg*dv);

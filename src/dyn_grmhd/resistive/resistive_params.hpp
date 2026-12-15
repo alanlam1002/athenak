@@ -39,6 +39,9 @@
 //!                                   histogram output, <basename>.rdup.txt)
 //!   resistive_qcheck       = none|budget|full (S3-Q local charge balance, GR2a(iii)
 //!                            budget; diagnostic only, <basename>.qchk.txt)
+//!   resistive_exc_flux     = both|active (default both; Track B exploratory: active
+//!                            builds the fluid and EM Riemann states of a face with
+//!                            exactly one excised neighbour from the active side only)
 //!   resistive_qcheck_nan_cycle = -1 (DR-18 negative test only: at this cycle the
 //!                            checker's own P_o of the first active cell of rank 0 is set
 //!                            to NaN; the evolved state is not touched)
@@ -77,6 +80,7 @@ struct ResistiveParams {
   bool dup_diag = false;  // item G drift diagnostic
   int qcheck = 0;         // S3-Q / GR2a(iii): 0 none, 1 budget, 2 full
   int qcheck_nan_cycle = -1;  // DR-18 negative test (checker-internal NaN)
+  bool exc_flux_active = false;  // Track B: one-sided Riemann states at excision faces
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default, 07 v2.9); d4 default offset
   // (DECISIONS 25)
   bool floor_accept = true;

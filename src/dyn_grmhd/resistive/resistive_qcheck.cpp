@@ -30,12 +30,19 @@
 //!   bounds the round-off of a current that cancels (E ~ -v x B, u || B, sigma dt >> 1).
 //! The weighted sums are restricted fine -> coarse exactly as E~ (SMR sync), so a coarse
 //! cell uses the area sum of the fine faces' currents.
+//! DR-18: a cell is counted in nchk only once every operand (dQ, Pc, Po, S, S' and the
+//! three residuals) is finite; non-finite cells are counted (nnonfinite) and any
+//! occurrence is fatal after the row is written; a file that cannot be written is fatal.
+//! DR-20: at a zero scale each ratio is the indicator (numerator > 0); the unscaled
+//! max|Pc|, max|Po| and max|dQ - Pc - Po| and S, S', |dQ - Pc - Po| at the worst r and r'
+//! cells are written next to the ratios.
 
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -61,6 +68,28 @@ void QFatal(const int line, const std::string &msg) {
             << msg << std::endl;
   std::exit(EXIT_FAILURE);
 }
+
+// finite test by the exponent bits (independent of fast-math assumptions)
+KOKKOS_INLINE_FUNCTION bool QFinite(const Real v) {
+  if constexpr (sizeof(Real) == 8) {
+    uint64_t u;
+    __builtin_memcpy(&u, &v, 8);
+    return ((u >> 52) & 0x7ffULL) != 0x7ffULL;
+  } else {
+    uint32_t u;
+    __builtin_memcpy(&u, &v, 4);
+    return ((u >> 23) & 0xffU) != 0xffU;
+  }
+}
+
+// x/s, or the indicator (x > 0) at a zero scale (DR-20 zero-scale rule)
+KOKKOS_INLINE_FUNCTION Real QRatio(const Real x, const Real s) {
+  return (s > 0.0) ? x/s : ((x > 0.0) ? 1.0 : 0.0);
+}
+
+constexpr int kQCOut = 22;
+enum QCCvIndex {kQCStat, kQCS, kQCS2, kQCE, kQCEa, kQCEb, kQCPc, kQCPo, kQCR, kQCR2,
+                kQCCv};
 
 DvceFaceFld4D<Real> FaceLike(const std::string &name, int nmb, int n3, int n2, int n1) {
   return DvceFaceFld4D<Real>(name, nmb, n3, n2, n1);
@@ -137,6 +166,7 @@ void ResistiveDynGR::QCAllocate(ParameterInput *pin) {
   qc_snap = FaceLike("resist_qc_snap", nmb, n3, n2, n1);
   qc_excl = DvceArray4D<int>("resist_qc_excl", nmb, n3, n2, n1);
   Kokkos::deep_copy(qc_excl, 0);
+  qc_cv = DvceArray5D<Real>("resist_qc_cv", nmb, kQCCv, n3, n2, n1);
   if (multilevel) {
     qc_ac_alias.x1f = DvceArray5D<Real>(qc_ac.x1f.data(), nmb, 1, n3, n2, n1+1);
     qc_ac_alias.x2f = DvceArray5D<Real>(qc_ac.x2f.data(), nmb, 1, n3, n2+1, n1);
@@ -429,7 +459,11 @@ void ResistiveDynGR::QCCheck(Driver *d, int p, bool step_end) {
     qc_q0 = q0;
     qc_q0_set = true;
   }
-  Real out[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  // out: 0 rmax 1 Camax 2 Cbmax 3 PcmaxS 4 PomaxS 5 nchk 6 nexcl 7 rmax' 8 Camax'
+  // 9 Cbmax' 10 nnonfinite 11 max|Pc| 12 max|Po| 13 max|dQ-Pc-Po| 14 maxS 15 maxS'
+  // 16-18 S, S', |dQ-Pc-Po| at the rmax cell, 19-21 the same at the rmax' cell
+  Real out[kQCOut];
+  for (int n = 0; n < kQCOut; ++n) out[n] = 0.0;
   if (qc_mode == 2) {
     auto n1_ = e1.x1f, n2_ = e1.x2f, n3_ = e1.x3f;
     auto p1 = e0.x1f, p2 = e0.x2f, p3 = e0.x3f;
@@ -437,17 +471,19 @@ void ResistiveDynGR::QCCheck(Driver *d, int p, bool step_end) {
     auto o1 = qc_ao.x1f, o2 = qc_ao.x2f, o3 = qc_ao.x3f;
     auto t1 = qc_aa.x1f, t2 = qc_aa.x2f, t3 = qc_aa.x3f;
     auto x = qc_excl;
-    Real rm = 0.0, cam = 0.0, cbm = 0.0, pcm = 0.0, pom = 0.0, nchk = 0.0, nex = 0.0;
-    Real rm2 = 0.0, cam2 = 0.0, cbm2 = 0.0;
-    Kokkos::parallel_reduce("resist_qc_cell",
-        Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, ks, js, is},
-                                               {nmb, ke + 1, je + 1, ie + 1}),
-    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &r_,
-                  Real &ca_, Real &cb_, Real &pc_, Real &po_, Real &nc_, Real &nx_,
-                  Real &r2_, Real &ca2_, Real &cb2_) {
+    auto cv = qc_cv;
+    // DR-18 negative test: a NaN in the checker's own P_o of one cell (state untouched)
+    const bool nanc = (params.qcheck_nan_cycle >= 0) &&
+                      (pmy_pack->pmesh->ncycle == params.qcheck_nan_cycle) &&
+                      (global_variable::my_rank == 0);
+    const Real qnan = std::numeric_limits<Real>::quiet_NaN();
+    // per cell (DR-18/DR-20): the operands, validated before anything is counted
+    par_for("resist_qc_cell", DevExeSpace(), 0, nmb - 1, ks, ke, js, je, is, ie,
+    KOKKOS_LAMBDA(int m, int k, int j, int i) {
+      for (int n = 0; n < kQCCv; ++n) cv(m, n, k, j, i) = 0.0;
       if (xon && exm(m, k, j, i) == 1) return;
       if (x(m, k, j, i) & 1) {
-        nx_ += 1.0;
+        cv(m, kQCStat, k, j, i) = 2.0;
         return;
       }
       const Real i1 = 1.0/size.d_view(m).dx1, i2 = 1.0/size.d_view(m).dx2;
@@ -477,39 +513,102 @@ void ResistiveDynGR::QCCheck(Driver *d, int p, bool step_end) {
               fabs(p3(m, k+1, j, i)) + fabs(p3(m, k, j, i)))*i3;
         ta += (t3(m, k+1, j, i) + t3(m, k, j, i))*i3;
       }
-      const Real pc = -dt*dc, po = -dt*dn;
-      nc_ += 1.0;
+      const Real pc = -dt*dc;
+      const Real po = (nanc && m == 0 && k == ks && j == js && i == is) ? qnan : -dt*dn;
       const Real s2 = s + dt*ta;
-      if (s2 > 0.0) {
-        const Real is2 = 1.0/s2;
-        r2_ = fmax(r2_, fabs(dq - pc - po)*is2);
-        ca2_ = fmax(ca2_, fabs(dq - pc + po)*is2);
-        cb2_ = fmax(cb2_, fabs(dq - 2.0*pc - po)*is2);
-      }
-      if (!(s > 0.0)) {
-        // E~ = 0 on all faces at both times: the balance must hold exactly
-        const Real e = fabs(dq - pc - po);
-        r_ = fmax(r_, (e > 0.0) ? 1.0 : 0.0);
-        if (!(s2 > 0.0)) r2_ = fmax(r2_, (e > 0.0) ? 1.0 : 0.0);
-        return;
-      }
-      const Real is_ = 1.0/s;
-      r_ = fmax(r_, fabs(dq - pc - po)*is_);
-      ca_ = fmax(ca_, fabs(dq - pc + po)*is_);
-      cb_ = fmax(cb_, fabs(dq - 2.0*pc - po)*is_);
-      pc_ = fmax(pc_, fabs(pc)*is_);
-      po_ = fmax(po_, fabs(po)*is_);
+      const Real e = fabs(dq - pc - po);
+      const Real ea = fabs(dq - pc + po), eb = fabs(dq - 2.0*pc - po);
+      const bool fin = QFinite(dq) && QFinite(pc) && QFinite(po) && QFinite(s) &&
+                       QFinite(s2) && QFinite(e) && QFinite(ea) && QFinite(eb);
+      cv(m, kQCStat, k, j, i) = fin ? 1.0 : 3.0;
+      if (!fin) return;
+      cv(m, kQCS, k, j, i) = s;
+      cv(m, kQCS2, k, j, i) = s2;
+      cv(m, kQCE, k, j, i) = e;
+      cv(m, kQCEa, k, j, i) = ea;
+      cv(m, kQCEb, k, j, i) = eb;
+      cv(m, kQCPc, k, j, i) = fabs(pc);
+      cv(m, kQCPo, k, j, i) = fabs(po);
+      cv(m, kQCR, k, j, i) = QRatio(e, s);
+      cv(m, kQCR2, k, j, i) = QRatio(e, s2);
+    });
+    auto pol = Kokkos::MDRangePolicy<Kokkos::Rank<4>>(DevExeSpace(), {0, ks, js, is},
+                                                       {nmb, ke + 1, je + 1, ie + 1});
+    // scaled maxima; a zero scale gives the indicator (numerator > 0) (DR-20)
+    Real rm = 0.0, cam = 0.0, cbm = 0.0, pcm = 0.0, pom = 0.0;
+    Real rm2 = 0.0, cam2 = 0.0, cbm2 = 0.0;
+    Kokkos::parallel_reduce("resist_qc_red1", pol,
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &r_,
+                  Real &ca_, Real &cb_, Real &pc_, Real &po_, Real &r2_, Real &ca2_,
+                  Real &cb2_) {
+      if (cv(m, kQCStat, k, j, i) != 1.0) return;
+      const Real s = cv(m, kQCS, k, j, i), s2 = cv(m, kQCS2, k, j, i);
+      const Real ea = cv(m, kQCEa, k, j, i), eb = cv(m, kQCEb, k, j, i);
+      r_ = fmax(r_, cv(m, kQCR, k, j, i));
+      ca_ = fmax(ca_, QRatio(ea, s));
+      cb_ = fmax(cb_, QRatio(eb, s));
+      pc_ = fmax(pc_, QRatio(cv(m, kQCPc, k, j, i), s));
+      po_ = fmax(po_, QRatio(cv(m, kQCPo, k, j, i), s));
+      r2_ = fmax(r2_, cv(m, kQCR2, k, j, i));
+      ca2_ = fmax(ca2_, QRatio(ea, s2));
+      cb2_ = fmax(cb2_, QRatio(eb, s2));
     }, Kokkos::Max<Real>(rm), Kokkos::Max<Real>(cam), Kokkos::Max<Real>(cbm),
-       Kokkos::Max<Real>(pcm), Kokkos::Max<Real>(pom), Kokkos::Sum<Real>(nchk),
-       Kokkos::Sum<Real>(nex), Kokkos::Max<Real>(rm2), Kokkos::Max<Real>(cam2),
-       Kokkos::Max<Real>(cbm2));
+       Kokkos::Max<Real>(pcm), Kokkos::Max<Real>(pom), Kokkos::Max<Real>(rm2),
+       Kokkos::Max<Real>(cam2), Kokkos::Max<Real>(cbm2));
+    // counts and unscaled maxima (control applicability, DR-20)
+    Real nchk = 0.0, nex = 0.0, nnf = 0.0, pca = 0.0, poa = 0.0, em = 0.0, sm = 0.0;
+    Real sm2 = 0.0;
+    Kokkos::parallel_reduce("resist_qc_red2", pol,
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &nc_,
+                  Real &nx_, Real &nf_, Real &pa_, Real &oa_, Real &e_, Real &s_,
+                  Real &s2_) {
+      const Real st = cv(m, kQCStat, k, j, i);
+      if (st == 2.0) nx_ += 1.0;
+      if (st == 3.0) nf_ += 1.0;
+      if (st != 1.0) return;
+      nc_ += 1.0;
+      pa_ = fmax(pa_, cv(m, kQCPc, k, j, i));
+      oa_ = fmax(oa_, cv(m, kQCPo, k, j, i));
+      e_ = fmax(e_, cv(m, kQCE, k, j, i));
+      s_ = fmax(s_, cv(m, kQCS, k, j, i));
+      s2_ = fmax(s2_, cv(m, kQCS2, k, j, i));
+    }, Kokkos::Sum<Real>(nchk), Kokkos::Sum<Real>(nex), Kokkos::Sum<Real>(nnf),
+       Kokkos::Max<Real>(pca), Kokkos::Max<Real>(poa), Kokkos::Max<Real>(em),
+       Kokkos::Max<Real>(sm), Kokkos::Max<Real>(sm2));
     out[0] = rm; out[1] = cam; out[2] = cbm; out[3] = pcm; out[4] = pom;
     out[5] = nchk; out[6] = nex; out[7] = rm2; out[8] = cam2; out[9] = cbm2;
+    out[10] = nnf; out[11] = pca; out[12] = poa; out[13] = em; out[14] = sm;
+    out[15] = sm2;
 #if MPI_PARALLEL_ENABLED
     MPI_Allreduce(MPI_IN_PLACE, out, 5, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, out + 5, 2, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, out + 7, 3, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, out + 10, 1, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, out + 11, 5, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
 #endif
+    // S, S' and the absolute residual at the worst r and r' cells (DR-20)
+    const Real grm = out[0], grm2 = out[7];
+    Real w[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    Kokkos::parallel_reduce("resist_qc_red3", pol,
+    KOKKOS_LAMBDA(const int m, const int k, const int j, const int i, Real &a0,
+                  Real &a1, Real &a2, Real &b0, Real &b1, Real &b2) {
+      if (cv(m, kQCStat, k, j, i) != 1.0) return;
+      if (cv(m, kQCR, k, j, i) == grm) {
+        a0 = fmax(a0, cv(m, kQCS, k, j, i));
+        a1 = fmax(a1, cv(m, kQCS2, k, j, i));
+        a2 = fmax(a2, cv(m, kQCE, k, j, i));
+      }
+      if (cv(m, kQCR2, k, j, i) == grm2) {
+        b0 = fmax(b0, cv(m, kQCS, k, j, i));
+        b1 = fmax(b1, cv(m, kQCS2, k, j, i));
+        b2 = fmax(b2, cv(m, kQCE, k, j, i));
+      }
+    }, Kokkos::Max<Real>(w[0]), Kokkos::Max<Real>(w[1]), Kokkos::Max<Real>(w[2]),
+       Kokkos::Max<Real>(w[3]), Kokkos::Max<Real>(w[4]), Kokkos::Max<Real>(w[5]));
+#if MPI_PARALLEL_ENABLED
+    MPI_Allreduce(MPI_IN_PLACE, w, 6, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    for (int n = 0; n < 6; ++n) out[16 + n] = w[n];
     for (int n = 0; n < 3; ++n) qc_run_max[n] = fmax(qc_run_max[n], out[n]);
     for (int n = 0; n < 3; ++n) qc_run_max[3 + n] = fmax(qc_run_max[3 + n], out[7 + n]);
     for (int n = 0; n < 2; ++n) qc_run_cur[n] = fmax(qc_run_cur[n], out[3 + n]);
@@ -531,24 +630,38 @@ void ResistiveDynGR::QCCheck(Driver *d, int p, bool step_end) {
     if (qc_mode == 2) QCListExcluded();
   }
   if (qc_mode != 2 && !step_end) return;
-  if (global_variable::my_rank != 0) return;
-  FILE *fp = std::fopen(qc_fname.c_str(), qc_header ? "a" : "w");
-  if (fp == nullptr) return;
-  if (!qc_header) {
-    std::fprintf(fp, "# resistive_qcheck %s, %s: cycle time stage(p, 0 = step end) "
-                 "nchk nexcl rmax Camax Cbmax PcmaxS PomaxS phi_out phi_exc "
-                 "sum_phi_out sum_phi_exc Q0 rmax' Camax' Cbmax'\n",
-                 (qc_mode == 2) ? "full" : "budget",
-                 d->integrator.c_str());
-    qc_header = true;
+  const bool bad = (out[10] > 0.0) || !QFinite(phi[0]) || !QFinite(phi[1]);
+  if (global_variable::my_rank == 0) {
+    FILE *fp = std::fopen(qc_fname.c_str(), qc_header ? "a" : "w");
+    if (fp == nullptr) QFatal(__LINE__, "resistive_qcheck: cannot open " + qc_fname);
+    if (!qc_header) {
+      std::fprintf(fp, "# resistive_qcheck %s, %s: cycle time stage(p, 0 = step end) "
+                   "nchk nexcl rmax Camax Cbmax PcmaxS PomaxS phi_out phi_exc "
+                   "sum_phi_out sum_phi_exc Q0 rmax' Camax' Cbmax' nnonfinite "
+                   "Pcmax_abs Pomax_abs resmax_abs Smax S'max S@rmax S'@rmax res@rmax "
+                   "S@rmax' S'@rmax' res@rmax'\n",
+                   (qc_mode == 2) ? "full" : "budget",
+                   d->integrator.c_str());
+      qc_header = true;
+    }
+    std::fprintf(fp, "%d %.16e %d %.0f %.0f %.6e %.6e %.6e %.6e %.6e %.16e %.16e %.16e "
+                 "%.16e %.16e %.6e %.6e %.6e %.0f %.6e %.6e %.6e %.6e %.6e %.6e %.6e "
+                 "%.6e %.6e %.6e %.6e\n", pmy_pack->pmesh->ncycle,
+                 pmy_pack->pmesh->time, step_end ? 0 : p, out[5], out[6], out[0], out[1],
+                 out[2], out[3], out[4], phi[0], phi[1], qc_phi_int[0], qc_phi_int[1],
+                 qc_q0, out[7], out[8], out[9], out[10], out[11], out[12], out[13],
+                 out[14], out[15], out[16], out[17], out[18], out[19], out[20], out[21]);
+    if (std::fclose(fp) != 0) {
+      QFatal(__LINE__, "resistive_qcheck: write to " + qc_fname + " failed");
+    }
   }
-  std::fprintf(fp, "%d %.16e %d %.0f %.0f %.6e %.6e %.6e %.6e %.6e %.16e %.16e %.16e "
-               "%.16e %.16e %.6e %.6e %.6e\n", pmy_pack->pmesh->ncycle,
-               pmy_pack->pmesh->time, step_end ? 0 : p, out[5], out[6], out[0], out[1],
-               out[2], out[3], out[4], phi[0], phi[1], qc_phi_int[0], qc_phi_int[1],
-               qc_q0,
-               out[7], out[8], out[9]);
-  std::fclose(fp);
+  if (bad) {
+    // DR-18: a non-finite operand anywhere is a failure, never a silent skip
+    QFatal(__LINE__, "resistive_qcheck: " + std::to_string(static_cast<int64_t>(out[10]))
+           + " cell(s) with a non-finite operand (or a non-finite surface flux) at cycle "
+           + std::to_string(pmy_pack->pmesh->ncycle) + ", checkpoint "
+           + std::to_string(step_end ? 0 : p));
+  }
 }
 
 //----------------------------------------------------------------------------------------
@@ -572,7 +685,8 @@ void ResistiveDynGR::QCListExcluded() {
   auto pm = pmy_pack->pmesh;
   std::string fn = qc_xname + ".r" + std::to_string(global_variable::my_rank);
   FILE *fp = std::fopen(fn.c_str(), qc_xheader ? "a" : "w");
-  if (fp != nullptr && !qc_xheader) {
+  if (fp == nullptr) QFatal(__LINE__, "resistive_qcheck: cannot open " + fn);
+  if (!qc_xheader) {
     std::fprintf(fp, "# cycle gid level gk gj gi (first exclusion of an active cell)\n");
   }
   qc_xheader = true;

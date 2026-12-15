@@ -1621,6 +1621,78 @@ void RunEdgeMetric(const int ntrial) {
 }
 
 //----------------------------------------------------------------------------------------
+//! Q-F (DR-20 independence): the convective charge-flux formulas against the physical
+//! current q w on a nonuniform profile, independent of the task code and of qflx. On a
+//! periodic grid, -(F_{i+1/2} - F_{i-1/2})/dx must converge at first order to the exact
+//! -d(q w)/dx for both signs of w (a sign or upwind-side error gives an O(1) error).
+
+void RunQF() {
+  const Real pi = 3.14159265358979323846;
+  auto qx = [=](Real x) { return 1.0 + 0.5*sin(2.0*pi*x) + 0.3*cos(6.0*pi*x); };
+  auto dqx = [=](Real x) { return pi*cos(2.0*pi*x) - 1.8*pi*sin(6.0*pi*x); };
+  auto dx_ = [=](Real x) { return 1.0 + 0.2*sin(4.0*pi*x); };
+  for (int sgn = -1; sgn <= 1; sgn += 2) {
+    const Real w0 = 0.4*sgn;
+    auto wx = [=](Real x) { return w0*(1.0 + 0.3*cos(2.0*pi*x)); };
+    auto dwx = [=](Real x) { return -w0*0.6*pi*sin(2.0*pi*x); };
+    for (int scheme = 0; scheme < 2; ++scheme) {
+      Real err[4];
+      for (int l = 0; l < 4; ++l) {
+        const int n = 64 << l;
+        const Real h = 1.0/n;
+        auto xc = [=](int i) { return (((i % n) + n) % n + 0.5)*h; };
+        Real e1 = 0.0, nrm = 0.0;
+        for (int i = 0; i < n; ++i) {
+          Real f[2];
+          for (int s = 0; s < 2; ++s) {
+            const int il = i - 1 + s, ir = i + s;   // face i-1/2 (s=0), i+1/2 (s=1)
+            const Real xf = (i + s)*h;
+            const Real ql = qx(xc(il)), qr = qx(xc(ir));
+            if (scheme == 0) {
+              const Real wf = wx(xf);
+              const Real dl = dx_(xc(il)), dr = dx_(xc(ir));
+              const Real fd = (wf >= 0.0) ? dl*wf : dr*wf;   // upwind mass flux
+              f[s] = resistive::ChargeFluxUpwind(fd, ql, dl, qr, dr);
+            } else {
+              const Real wl = wx(xc(il)), wr = wx(xc(ir));
+              f[s] = resistive::ChargeFluxRusanov(ql, wl, qr, wr, 0.52);
+            }
+          }
+          const Real x = xc(i);
+          const Real ex = -(dqx(x)*wx(x) + qx(x)*dwx(x));
+          e1 += fabs(-(f[1] - f[0])/h - ex)*h;
+          nrm += fabs(ex)*h;
+        }
+        err[l] = e1/nrm;
+      }
+      const Real order = log2(err[2]/err[3]);
+      const std::string nm = std::string("Q-F ") + (scheme ? "rusanov" : "upwind") +
+                             (sgn > 0 ? " w>0" : " w<0");
+      Report(nm + " rel L1 err N=512", err[3], 0.05);
+      Report(nm + " order deficit (0.9 - p)", fmax(0.9 - order, 0.0), 0.0);
+      // upwind side: at constant w the scheme must dissipate sum q^2 (a downwind or
+      // wrong-side choice is also first-order consistent but anti-dissipative)
+      const int n = 128;
+      const Real h = 1.0/n;
+      auto xc = [=](int i) { return (((i % n) + n) % n + 0.5)*h; };
+      Real rate = 0.0, scl = 0.0;
+      for (int i = 0; i < n; ++i) {
+        Real f[2];
+        for (int s = 0; s < 2; ++s) {
+          const Real ql = qx(xc(i - 1 + s)), qr = qx(xc(i + s));
+          f[s] = (scheme == 0) ? resistive::ChargeFluxUpwind(w0, ql, 1.0, qr, 1.0)
+                               : resistive::ChargeFluxRusanov(ql, w0, qr, w0, fabs(w0));
+        }
+        rate += qx(xc(i))*(-(f[1] - f[0]));
+        scl += fabs(qx(xc(i))*f[0]);
+      }
+      Report(nm + " dissipation sign (const w)", (rate < 0.0) ? 0.0 : 1.0 + rate/scl,
+             0.0);
+    }
+  }
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn ProblemGenerator::ResistiveUnitTests()
 
 void ProblemGenerator::ResistiveUnitTests(ParameterInput *pin, const bool restart) {
@@ -1670,6 +1742,7 @@ void ProblemGenerator::ResistiveUnitTests(ParameterInput *pin, const bool restar
     RunK2K3<Kokkos::DefaultHostExecutionSpace>("host", ntrial, eosh);
     RunC3(ntrial);
   }
+  RunQF();
 
   if (g_failed) {
     std::cout << "### FATAL ERROR: resistive unit tests FAILED" << std::endl;

@@ -260,6 +260,7 @@ class ResistiveDynGR {
   DvceFaceFld5D<Real> qc_aa_alias{"resist_qc_aaa", 1, 1, 1, 1, 1};
   MeshBoundaryValuesCC *qc_sync[3] = {nullptr, nullptr, nullptr};
   DvceArray4D<int> qc_excl;  // 1: an active face was written outside CT/implicit
+  DvceArray5D<Real> qc_cv;   // per-cell S, S', |dQ - Pc - Po|, r, r' (DR-20 worst cell)
   bool qc_snapped = false, qc_q0_set = false;
   Real qc_q0 = 0.0, qc_phi_int[2] = {0.0, 0.0}, qc_phi_abs[2] = {0.0, 0.0};
   Real qc_run_max[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, qc_run_cur[2] = {0.0, 0.0};

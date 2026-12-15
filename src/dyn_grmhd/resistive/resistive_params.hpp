@@ -39,6 +39,9 @@
 //!                                   histogram output, <basename>.rdup.txt)
 //!   resistive_qcheck       = none|budget|full (S3-Q local charge balance, GR2a(iii)
 //!                            budget; diagnostic only, <basename>.qchk.txt)
+//!   resistive_qcheck_nan_cycle = -1 (DR-18 negative test only: at this cycle the
+//!                            checker's own P_o of the first active cell of rank 0 is set
+//!                            to NaN; the evolved state is not touched)
 
 #include <string>
 
@@ -73,6 +76,7 @@ struct ResistiveParams {
   Real hist_dt = -1.0;    // K5-run histogram output interval
   bool dup_diag = false;  // item G drift diagnostic
   int qcheck = 0;         // S3-Q / GR2a(iii): 0 none, 1 budget, 2 full
+  int qcheck_nan_cycle = -1;  // DR-18 negative test (checker-internal NaN)
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default, 07 v2.9); d4 default offset
   // (DECISIONS 25)
   bool floor_accept = true;

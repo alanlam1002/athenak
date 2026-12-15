@@ -36,7 +36,7 @@ const std::vector<std::string> &ResistiveKeys() {
     "resistive_freeze_background", "resistive_implicit_residual", "resistive_hist_dt",
     "resistive_floor_accept", "resistive_floor_accept_tol", "resistive_d4",
     "resistive_fail_reason_cycles", "resistive_dup_diag", "resistive_rexcise",
-    "resistive_qcheck"};
+    "resistive_qcheck", "resistive_qcheck_nan_cycle"};
   return keys;
 }
 
@@ -167,6 +167,7 @@ ResistiveParams ParseResistiveParams(ParameterInput *pin, const std::string &blo
     Fatal(__LINE__, "<" + block + "> resistive_qcheck = '" + qc +
           "' not recognised; use none|budget|full");
   }
+  rp.qcheck_nan_cycle = pin->GetOrAddInteger(block, "resistive_qcheck_nan_cycle", -1);
   // 07 v2.8 §3.2.3 fallback keys (FA + blend default since v2.9, DECISIONS 23)
   rp.floor_accept = pin->GetOrAddBoolean(block, "resistive_floor_accept", true);
   rp.floor_accept_tol = pin->GetOrAddReal(block, "resistive_floor_accept_tol", 1.0e-3);

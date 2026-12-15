@@ -1330,12 +1330,14 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
         ed_(m, resistive::kECode, k, j, i) = resistive::kECExcised;
         const int o = resistive::kGOffCorr + resistive::kGCExc*resistive::kGCStat;
         Kokkos::atomic_add(&edg_(o + resistive::kGCn), 1.0);
-        Kokkos::atomic_add(&edg_(o + resistive::kGCdD), (u0_(m, IDN, k, j, i) - edold[0])*edv);
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdD),
+                           (u0_(m, IDN, k, j, i) - edold[0])*edv);
         for (int a = 0; a < 3; ++a) {
           Kokkos::atomic_add(&edg_(o + resistive::kGCdS + a),
                              (u0_(m, IM1 + a, k, j, i) - edold[1 + a])*edv);
         }
-        Kokkos::atomic_add(&edg_(o + resistive::kGCdT), (u0_(m, IEN, k, j, i) - edold[4])*edv);
+        Kokkos::atomic_add(&edg_(o + resistive::kGCdT),
+                           (u0_(m, IEN, k, j, i) - edold[4])*edv);
       }
       return;
     }
@@ -1446,8 +1448,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveC2P(const bool record,
         const Real dt = (u0_(m, IEN, k, j, i) - edold[4])*edv;
         ed_(m, resistive::kEDD, k, j, i) += dd;
         ed_(m, resistive::kEDT, k, j, i) += dt;
-        const int o = resistive::kGOffCorr +
-                      (ceil_on ? resistive::kGCCeil : resistive::kGCFloor)*resistive::kGCStat;
+        const int cc = ceil_on ? resistive::kGCCeil : resistive::kGCFloor;
+        const int o = resistive::kGOffCorr + cc*resistive::kGCStat;
         Kokkos::atomic_add(&edg_(o + resistive::kGCn), 1.0);
         Kokkos::atomic_add(&edg_(o + resistive::kGCdD), dd);
         Kokkos::atomic_add(&edg_(o + resistive::kGCdT), dt);
@@ -1570,7 +1572,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(const int pstage,
     const int sb = static_cast<int>(ed_(m, rs::kESBits, k, j, i));
     int c = rs::kGNormal;
     if (code & rs::kECKeepst) {
-      c = (sb & 128) ? rs::kGKeepFA : ((sb & (512 | 1024)) ? rs::kGKeepIL : rs::kGKeepOther);
+      c = (sb & 128) ? rs::kGKeepFA
+                     : ((sb & (512 | 1024)) ? rs::kGKeepIL : rs::kGKeepOther);
     } else if (code & (rs::kECConsFloor | rs::kECCeil)) {
       c = rs::kGOver;
     } else if (code & rs::kECErr) {
@@ -1616,7 +1619,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(const int pstage,
                  "[floor, ceiling, excision x (n dD dS1 dS2 dS3 dtau), signed, x dV] "
                  "[c2p err, err w/o cons write, err with cons write, keepst, prim_floor, "
                  "sum D dV, sum tau dV (non-excised)]; F = fluid D + |tau|\n",
-                 static_cast<int>(resistive::kNEDG), static_cast<int>(resistive::kGHBins));
+                 static_cast<int>(resistive::kNEDG),
+                 static_cast<int>(resistive::kGHBins));
     presist->ed_header = true;
   }
   std::fprintf(fp, "%.16e %d %d", pmesh->time, pmesh->ncycle, pstage);
@@ -1637,7 +1641,9 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::ResistiveErrDiag(const int pstage,
     ProbeFace(&f, "b", bf);
     if (doffon) f.Add("doff", doff_);
     Kokkos::deep_copy(ed_, 0.0);
-    while (presist->ed_next <= pmesh->time + pmesh->dt) presist->ed_next += presist->ed_dt;
+    while (presist->ed_next <= pmesh->time + pmesh->dt) {
+      presist->ed_next += presist->ed_dt;
+    }
   }
 }
 

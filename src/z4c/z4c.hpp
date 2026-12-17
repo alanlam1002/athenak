@@ -225,6 +225,10 @@ class Z4c {
     CartoonMode cartoon;
     bool cartoon_ydiss;
     int cartoon_npt;
+    // M2g (D-035): <z4c> cartoon_deriv = interp (default, the u_cart cache) | analytic
+    // (CalcRHS takes the Cartoon-direction derivatives from the exact axisymmetric
+    // identities, z4c_cartoon_analytic.hpp, and neither fills nor reads u_cart).
+    bool cartoon_analytic;
     // D-025: run the ADM-constraint task only on cycles that write an output (default
     // false: every cycle, as before)
     bool constraints_on_output_only;

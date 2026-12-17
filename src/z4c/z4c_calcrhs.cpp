@@ -23,6 +23,7 @@
 #include "z4c/tmunu.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "z4c/z4c_pos.hpp"
+#include "z4c/z4c_cartoon_analytic.hpp"
 
 namespace z4c {
 
@@ -41,11 +42,17 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
   // Cartoon (D-006): refill the cache from u0 and read the Z4c fields from it. u_cart's
   // plane k = ng is the mesh plane k = ks (= 0): reads use k, writes use kw = k - koff.
   // In 3D, koff = 0 and the accessors are the usual u0 slices.
+  // M2g (D-035), cartoon_deriv = analytic: no cache. Fields are read from u0 (koff = 0),
+  // the x1, x2 derivatives are the usual stencils, and every x3 derivative comes from the
+  // axisymmetric identities (z4c_cartoon_analytic.hpp) evaluated at the cell.
   const bool cartoon = pmy_pack->pz4c->IsCartoon();
-  if (cartoon) pmy_pack->pz4c->CartoonFill(pmy_pack);
-  const int koff = cartoon ? indcs.ng - ks : 0;
+  const bool canalytic = cartoon && pmy_pack->pz4c->opt.cartoon_analytic;
+  const bool ccache = cartoon && !canalytic;
+  if (ccache) pmy_pack->pz4c->CartoonFill(pmy_pack);
+  const int koff = ccache ? indcs.ng - ks : 0;
+  const int nd = canalytic ? 2 : 3;  // directions taken by stencils
 
-  auto &z4c = cartoon ? pmy_pack->pz4c->z4c_cart : pmy_pack->pz4c->z4c;
+  auto &z4c = ccache ? pmy_pack->pz4c->z4c_cart : pmy_pack->pz4c->z4c;
   auto &rhs = pmy_pack->pz4c->rhs;
   auto &opt = pmy_pack->pz4c->opt;
 
@@ -275,7 +282,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
     // 1st derivatives
     //
     // Scalars
-    for(int a = 0; a < 3; ++a) {
+    for(int a = 0; a < nd; ++a) {
       dalpha_d(a) = Dx<NGHOST>(a, idx, z4c.alpha, m,k,j,i);
       dchi_d  (a) = Dx<NGHOST>(a, idx, z4c.chi,   m,k,j,i);
       dKhat_d (a) = Dx<NGHOST>(a, idx, z4c.vKhat,  m,k,j,i);
@@ -284,7 +291,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
 
     // Vectors
     for(int a = 0; a < 3; ++a)
-    for(int b = 0; b < 3; ++b) {
+    for(int b = 0; b < nd; ++b) {
       dbeta_du(b,a) = Dx<NGHOST>(b, idx, z4c.beta_u, m,a,k,j,i);
       dGam_du(b,a) = Dx<NGHOST>(b, idx, z4c.vGam_u,  m,a,k,j,i);
     }
@@ -292,7 +299,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
     // Tensors
     for(int a = 0; a < 3; ++a)
     for(int b = a; b < 3; ++b)
-    for(int c = 0; c < 3; ++c) {
+    for(int c = 0; c < nd; ++c) {
       dg_ddd(c,a,b) = Dx<NGHOST>(c, idx, z4c.g_dd, m,a,b,k,j,i);
     }
 
@@ -300,11 +307,11 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
     // 2nd derivatives
     //
     // Scalars
-    for(int a = 0; a < 3; ++a) {
+    for(int a = 0; a < nd; ++a) {
       ddalpha_dd(a,a) = Dxx<NGHOST>(a, idx, z4c.alpha, m,k,j,i);
       ddchi_dd(a,a) = Dxx<NGHOST>(a, idx, z4c.chi,   m,k,j,i);
 
-      for(int b = a + 1; b < 3; ++b) {
+      for(int b = a + 1; b < nd; ++b) {
         ddalpha_dd(a,b) = Dxy<NGHOST>(a, b, idx, z4c.alpha, m,k,j,i);
         ddchi_dd(a,b) = Dxy<NGHOST>(a, b, idx, z4c.chi,   m,k,j,i);
       }
@@ -312,9 +319,9 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
 
     // Vectors
     for(int c = 0; c < 3; ++c)
-    for(int a = 0; a < 3; ++a) {
+    for(int a = 0; a < nd; ++a) {
       ddbeta_ddu(a,a,c) = Dxx<NGHOST>(a, idx, z4c.beta_u, m,c,k,j,i);
-      for(int b = a + 1; b < 3; ++b) {
+      for(int b = a + 1; b < nd; ++b) {
         ddbeta_ddu(a,b,c) = Dxy<NGHOST>(a, b, idx, z4c.beta_u, m,c,k,j,i);
       }
     }
@@ -322,10 +329,74 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
     // Tensors
     for(int c = 0; c < 3; ++c)
     for(int d = c; d < 3; ++d)
-    for(int a = 0; a < 3; ++a) {
+    for(int a = 0; a < nd; ++a) {
       ddg_dddd(a,a,c,d) = Dxx<NGHOST>(a, idx, z4c.g_dd, m,c,d,k,j,i);
-      for(int b = a + 1; b < 3; ++b) {
+      for(int b = a + 1; b < nd; ++b) {
         ddg_dddd(a,b,c,d) = Dxy<NGHOST>(a, b, idx, z4c.g_dd, m,c,d,k,j,i);
+      }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // M2g (D-035): x3 derivatives from the axisymmetric identities (cartoon_deriv =
+    // analytic). Inputs: the values and the x1, x2 derivatives above; 1/x1 at the cell
+    // centre (>= dx1/2, no regularisation). The x3 advection term is beta^3 d_3 u with
+    // the analytic (centred) d_3 u; scalars have d_3 = 0.
+    if (canalytic) {
+      const Real x1v = CellCenterX(i - is, indcs.nx1, size.d_view(m).x1min,
+                                   size.d_view(m).x1max);
+      const Real ox = 1.0/x1v, ox2 = ox*ox;
+      const Real beta3 = z4c.beta_u(m,2,k,j,i);
+      Real v[6], d1v[6], d2v[6], d3[6], d33[6], d13[6], d23[6];
+      // scalars
+      dalpha_d(2) = 0.0; dchi_d(2) = 0.0; dKhat_d(2) = 0.0; dTheta_d(2) = 0.0;
+      ddalpha_dd(0,2) = 0.0; ddalpha_dd(1,2) = 0.0;
+      ddalpha_dd(2,2) = CartoonAnalyticScalarD33(dalpha_d(0), ox);
+      ddchi_dd(0,2) = 0.0; ddchi_dd(1,2) = 0.0;
+      ddchi_dd(2,2) = CartoonAnalyticScalarD33(dchi_d(0), ox);
+      // shift: first and second derivatives, advection
+      for (int a = 0; a < 3; ++a) {
+        v[a] = z4c.beta_u(m,a,k,j,i); d1v[a] = dbeta_du(0,a); d2v[a] = dbeta_du(1,a);
+      }
+      CartoonAnalyticVector(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+      for (int a = 0; a < 3; ++a) {
+        dbeta_du(2,a) = d3[a];
+        ddbeta_ddu(2,2,a) = d33[a];
+        ddbeta_ddu(0,2,a) = d13[a];
+        ddbeta_ddu(1,2,a) = d23[a];
+        Lbeta_u(a) += beta3*d3[a];
+      }
+      // Gamma-hat: first derivative and advection
+      for (int a = 0; a < 3; ++a) {
+        v[a] = z4c.vGam_u(m,a,k,j,i); d1v[a] = dGam_du(0,a); d2v[a] = dGam_du(1,a);
+      }
+      CartoonAnalyticVector(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+      for (int a = 0; a < 3; ++a) {
+        dGam_du(2,a) = d3[a];
+        LGam_u(a) += beta3*d3[a];
+      }
+      // conformal metric: first and second derivatives, advection
+      for (int a = 0, n = 0; a < 3; ++a)
+      for (int b = a; b < 3; ++b, ++n) {
+        v[n] = z4c.g_dd(m,a,b,k,j,i); d1v[n] = dg_ddd(0,a,b); d2v[n] = dg_ddd(1,a,b);
+      }
+      CartoonAnalyticSymTensor(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+      for (int a = 0, n = 0; a < 3; ++a)
+      for (int b = a; b < 3; ++b, ++n) {
+        dg_ddd(2,a,b) = d3[n];
+        ddg_dddd(2,2,a,b) = d33[n];
+        ddg_dddd(0,2,a,b) = d13[n];
+        ddg_dddd(1,2,a,b) = d23[n];
+        Lg_dd(a,b) += beta3*d3[n];
+      }
+      // A-tilde: advection only (d_3 needs the values alone)
+      for (int a = 0, n = 0; a < 3; ++a)
+      for (int b = a; b < 3; ++b, ++n) {
+        v[n] = z4c.vA_dd(m,a,b,k,j,i); d1v[n] = 0.0; d2v[n] = 0.0;
+      }
+      CartoonAnalyticSymTensor(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+      for (int a = 0, n = 0; a < 3; ++a)
+      for (int b = a; b < 3; ++b, ++n) {
+        LA_dd(a,b) += beta3*d3[n];
       }
     }
 
@@ -335,7 +406,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
 
     //
     // Scalars
-    for(int a = 0; a < 3; ++a) {
+    for(int a = 0; a < nd; ++a) {
       Lalpha += Lx<NGHOST>(a, idx, z4c.beta_u, z4c.alpha, m,a,k,j,i);
       Lchi   += Lx<NGHOST>(a, idx, z4c.beta_u, z4c.chi,   m,a,k,j,i);
       LKhat  += Lx<NGHOST>(a, idx, z4c.beta_u, z4c.vKhat,  m,a,k,j,i);
@@ -344,7 +415,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
 
     //
     // Vectors
-    for(int a = 0; a < 3; ++a)
+    for(int a = 0; a < nd; ++a)
     for(int b = 0; b < 3; ++b) {
       Lbeta_u(b) += Lx<NGHOST>(a, idx, z4c.beta_u, z4c.beta_u, m,a,b,k,j,i);
       LGam_u(b)  += Lx<NGHOST>(a, idx, z4c.beta_u, z4c.vGam_u,  m,a,b,k,j,i);
@@ -354,7 +425,7 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
     // Tensors
     for(int a = 0; a < 3; ++a)
     for(int b = a; b < 3; ++b)
-    for(int c = 0; c < 3; ++c) {
+    for(int c = 0; c < nd; ++c) {
       Lg_dd(a,b) += Lx<NGHOST>(c, idx, z4c.beta_u, z4c.g_dd, m,c,a,b,k,j,i);
       LA_dd(a,b) += Lx<NGHOST>(c, idx, z4c.beta_u, z4c.vA_dd, m,c,a,b,k,j,i);
     }
@@ -691,10 +762,10 @@ TaskStatus Z4c::CalcRHS(Driver *pdriver, int stage) {
   //
   Real &diss = pmy_pack->pz4c->diss;
   // Cartoon: dissipation reads u_cart, and acts in y only if cartoon_ydiss (SACRA-2D has
-  // no y dissipation).
-  auto &u_in = cartoon ? pmy_pack->pz4c->u_cart : pmy_pack->pz4c->u0;
+  // no y dissipation). With cartoon_deriv = analytic it reads u0 and acts in x1, x2 only.
+  auto &u_in = ccache ? pmy_pack->pz4c->u_cart : pmy_pack->pz4c->u0;
   auto &u_rhs = pmy_pack->pz4c->u_rhs;
-  const int ndiss = (cartoon && !opt.cartoon_ydiss) ? 2 : 3;
+  const int ndiss = (cartoon && (canalytic || !opt.cartoon_ydiss)) ? 2 : 3;
   par_for("K-O Dissipation",
   DevExeSpace(),0,nmb-1,0,nz4c-1,ks,ke,js,je,is,ie,
   KOKKOS_LAMBDA(const int m, const int n, const int k, const int j, const int i) {

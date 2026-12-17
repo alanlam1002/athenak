@@ -225,9 +225,23 @@ void Z4c::CartoonSetup(ParameterInput *pin) {
               << "Z4c: " << msg << std::endl;
     std::exit(EXIT_FAILURE);
   };
+  // M2g (D-035): read without adding a default, so the parameter dump is unchanged
+  opt.cartoon_analytic = false;
+  if (pin->DoesParameterExist("z4c", "cartoon_deriv")) {
+    const std::string cd = pin->GetString("z4c", "cartoon_deriv");
+    if (cd == "analytic") {
+      opt.cartoon_analytic = true;
+    } else if (cd != "interp") {
+      fatal("<z4c> cartoon_deriv must be interp or analytic, not '" + cd + "'");
+    }
+  }
   switch (pm->coord_general) {
     case CoordinateGeneral::cartesian:
       // Standard Z4c, unchanged (1D/2D Cartesian Z4c is left exactly as it was).
+      if (opt.cartoon_analytic) {
+        fatal("<z4c> cartoon_deriv = analytic needs 2D Cartoon (coord = "
+              "cylindrical_axisym)");
+      }
       opt.cartoon = CartoonMode::none;
       return;
     case CoordinateGeneral::cylindrical_axisym:
@@ -337,6 +351,12 @@ void Z4c::CartoonSetup(ParameterInput *pin) {
     for (int n = 0; n < nz4c; ++n) {
       std::printf("    %-10s (%-7s) %s\n", Z4c_names[n], kPhysName[n],
                   t.p[n] > 0 ? "+1 even (mirror)" : "-1 odd  (reflect -ve)");
+    }
+    if (opt.cartoon_analytic) {
+      std::cout << "  cartoon_deriv = analytic (D-035): CalcRHS takes the x3 derivatives "
+                << "from the axisymmetric identities; KO acts in x1, x2 only"
+                << (opt.cartoon_ydiss ? " (cartoon_ydiss = true is IGNORED)" : "")
+                << std::endl;
     }
   }
   CartoonAlloc();

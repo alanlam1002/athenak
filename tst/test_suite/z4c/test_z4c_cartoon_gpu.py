@@ -93,3 +93,26 @@ def test_cartoon_m2e_bl_gpu(ng):
         cc.check_m2e_bl(ng)
     finally:
         testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2g_analytic_gpu(ng):
+    try:
+        cc.check_m2g(ng)
+    finally:
+        testutils.cleanup()
+
+
+@pytest.mark.parametrize("ng", [2, 3, 4])
+def test_cartoon_m2g_flip_fails_gpu(ng):
+    try:
+        cc.check_m2g_flip_fails(ng)
+    finally:
+        testutils.cleanup()
+
+
+def test_cartoon_m2g_fatals_gpu():
+    try:
+        cc.check_m2g_fatals()
+    finally:
+        testutils.cleanup()

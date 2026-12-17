@@ -88,6 +88,19 @@
 //!        err_trk_vel  max |v + beta(0, x2)|          (interpolation order 2 ng)
 //!        max_trk_vel  largest |beta(0, x2)|          (must not be 0)
 //!        err_trk_pos  x1, x3, their velocities, and x2 - (x2_0 + dt v) (gate)
+//!
+//! M2g (D-035, chat/0029): cartoon_deriv = analytic. On the rotating field in u0 (axis
+//! ghosts from the D-002 BC), the x3 derivatives from z4c_cartoon_analytic.hpp with FD
+//! in-plane derivatives, against the hyper-dual exact ones (<problem> m2g, default true):
+//!        err_an_d3                 values only                   (round-off, gate)
+//!        err_an_d33, _d13, _d23    every column; _c0 ... _c3 the first four columns
+//!                                  (x1 = dx1/2 ...), _far x1 >= 0.25       (FD order)
+//!        max_an_{d33,d13}_c0_{val,der,sum}  first column: largest value-term group,
+//!                                  derivative-term group and their sum (cancellation)
+//!        err_rhs_an (_c0, _far)    CalcRHS analytic - interp on the same state
+//!        max_rhs                   size of the RHS (must not be 0)
+//! <problem> m2g_flip = true reverses the rotation sense (d3, d13, d23 change sign): the
+//! err_an_d3 gate must fail.
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -108,6 +121,7 @@
 #include "z4c/compact_object_tracker.hpp"
 #include "z4c/z4c_pos.hpp"
 #include "z4c/fastflow_cartoon.hpp"
+#include "z4c/z4c_cartoon_analytic.hpp"
 
 #if MPI_PARALLEL_ENABLED
 #include <mpi.h>
@@ -365,6 +379,226 @@ void RunDerivs(MeshBlockPack *pmbp, DvceArray5D<Real> uc) {
   Report("err_dyy", DerivErrors<NG>(pmbp, uc, 1));
   Report("err_dxy", DerivErrors<NG>(pmbp, uc, 2));
   Report("err_dyz", DerivErrors<NG>(pmbp, uc, 3));
+}
+
+//----------------------------------------------------------------------------------------
+// M2g (D-035): x3 derivatives from the axisymmetric identities (z4c_cartoon_analytic.hpp)
+// with in-plane FD derivatives of u0 (y = 0 plane, axis ghosts from the D-002 BC), for
+// every Z4c variable. which: 0 d3, 1 d33, 2 d13, 3 d23. part: 0 full, 1 the value terms
+// alone (in-plane derivatives set to 0), 2 the derivative terms alone (values set to 0).
+// sgn = -1 is the negative control: the rotation sense reversed (d3, d13, d23 change
+// sign, d33 does not).
+template <int NG>
+KOKKOS_INLINE_FUNCTION
+void AnalyticX3(const DvceArray5D<Real> &u, const int m, const int k, const int j,
+                const int i, const Real idx[3], const Real ox, const Real ox2,
+                const int which, const int part, const Real sgn, Real *out) {
+  const Real wv = (part == 2) ? 0.0 : 1.0, wd = (part == 1) ? 0.0 : 1.0;
+  const Real so = (which == 1) ? 1.0 : sgn;
+  auto pick = [&](const Real *d3, const Real *d33, const Real *d13, const Real *d23,
+                  int c) {
+    return which == 0 ? d3[c] : (which == 1 ? d33[c] : (which == 2 ? d13[c] : d23[c]));
+  };
+  const int scal[4] = {Z4c::I_Z4C_CHI, Z4c::I_Z4C_KHAT, Z4c::I_Z4C_THETA,
+                       Z4c::I_Z4C_ALPHA};
+  for (int q = 0; q < 4; ++q) {
+    VarN f{u, scal[q]};
+    const Real d1 = wd*Dx<NG>(0, idx, f, m, k, j, i);
+    out[scal[q]] = (which == 1) ? z4c::CartoonAnalyticScalarD33(d1, ox) : 0.0;
+  }
+  Real v[6], d1v[6], d2v[6], d3[6], d33[6], d13[6], d23[6];
+  const int vecs[2] = {Z4c::I_Z4C_BETAX, Z4c::I_Z4C_GAMX};
+  for (int q = 0; q < 2; ++q) {
+    for (int c = 0; c < 3; ++c) {
+      VarN f{u, vecs[q] + c};
+      v[c] = wv*u(m,f.n,k,j,i);
+      d1v[c] = wd*Dx<NG>(0, idx, f, m, k, j, i);
+      d2v[c] = wd*Dx<NG>(1, idx, f, m, k, j, i);
+    }
+    z4c::CartoonAnalyticVector(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+    for (int c = 0; c < 3; ++c) out[vecs[q] + c] = so*pick(d3, d33, d13, d23, c);
+  }
+  const int tens[2] = {Z4c::I_Z4C_GXX, Z4c::I_Z4C_AXX};
+  for (int q = 0; q < 2; ++q) {
+    for (int c = 0; c < 6; ++c) {
+      VarN f{u, tens[q] + c};
+      v[c] = wv*u(m,f.n,k,j,i);
+      d1v[c] = wd*Dx<NG>(0, idx, f, m, k, j, i);
+      d2v[c] = wd*Dx<NG>(1, idx, f, m, k, j, i);
+    }
+    z4c::CartoonAnalyticSymTensor(v, d1v, d2v, ox, ox2, d3, d33, d13, d23);
+    for (int c = 0; c < 6; ++c) out[tens[q] + c] = so*pick(d3, d33, d13, d23, c);
+  }
+}
+
+// max over interior cells of |analytic x3 derivative - exact| per variable. col: column
+// counted from the axis (0 = x1 = dx1/2), -1 every column, -2 x1 >= 0.25 (a fixed
+// distance from the axis, so 1/x1 does not grow with resolution there).
+template <int NG>
+Errs AnalyticErrors(MeshBlockPack *pmbp, const int which, const int col, const Real sgn) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je, ks = indcs.ks;
+  const int nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  const RegionIndcs indcs_ = pmbp->pmesh->mb_indcs;
+  auto u0 = pmbp->pz4c->u0;
+  Errs e;
+  for (int n = 0; n < Z4c::nz4c; ++n) {
+    Real emax = 0.0;
+    Kokkos::parallel_reduce("cartoon_test_analytic_err",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, is},
+                                             {nmb, je+1, ie+1}),
+    KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+      const Real dx = size.d_view(m).dx1, dz = size.d_view(m).dx2;
+      Real x, z, yp;
+      Z4cCartesianPos(kAx, size.d_view(m), indcs_, 0, j, i, x, z, yp);
+      const int c = static_cast<int>(Kokkos::floor(x/dx));
+      if ((col >= 0 && c != col) || (col == -2 && x < 0.25)) return;
+      const Real idx[3] = {1.0/dx, 1.0/dz, 1.0/dx};
+      const Real ox = 1.0/x, ox2 = ox*ox;
+      Real out[Z4c::nz4c];
+      AnalyticX3<NG>(u0, m, ks, j, i, idx, ox, ox2, which, 0, sgn, out);
+      HD X(x), Y(0.0), Z(z);
+      if (which <= 1) {
+        Y = HD(0.0, 1, 1, 0);
+      } else if (which == 2) {
+        X = HD(x, 1, 0, 0); Y = HD(0.0, 0, 1, 0);
+      } else {
+        Z = HD(z, 1, 0, 0); Y = HD(0.0, 0, 1, 0);
+      }
+      HD a[Z4c::nz4c];
+      AnalyticState<HD>(X, Y, Z, a);
+      const Real ex = (which == 0) ? a[n].b : a[n].ab;
+      mx = Kokkos::fmax(mx, Kokkos::fabs(out[n] - ex));
+    }, Kokkos::Max<Real>(emax));
+    e.v[n] = emax;
+  }
+  return e;
+}
+
+// first column (x1 = dx1/2), over cells and components: res[0] max |value terms|,
+// res[1] max |derivative terms|, res[2] max |sum|. The terms grow like 1/dx1 where they
+// cancel (odd components); res[0]/res[2] is the loss of digits.
+template <int NG>
+void AnalyticCancellation(MeshBlockPack *pmbp, const int which, Real res[3]) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je, ks = indcs.ks;
+  const int nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  const RegionIndcs indcs_ = pmbp->pmesh->mb_indcs;
+  auto u0 = pmbp->pz4c->u0;
+  for (int q = 0; q < 3; ++q) {
+    Real rmax = 0.0;
+    Kokkos::parallel_reduce("cartoon_test_analytic_cancel",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, is},
+                                             {nmb, je+1, ie+1}),
+    KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+      const Real dx = size.d_view(m).dx1, dz = size.d_view(m).dx2;
+      Real x, z, yp;
+      Z4cCartesianPos(kAx, size.d_view(m), indcs_, 0, j, i, x, z, yp);
+      if (x > dx) return;
+      const Real idx[3] = {1.0/dx, 1.0/dz, 1.0/dx};
+      const Real ox = 1.0/x, ox2 = ox*ox;
+      Real full[Z4c::nz4c], tv[Z4c::nz4c], td[Z4c::nz4c];
+      AnalyticX3<NG>(u0, m, ks, j, i, idx, ox, ox2, which, 0, 1.0, full);
+      AnalyticX3<NG>(u0, m, ks, j, i, idx, ox, ox2, which, 1, 1.0, tv);
+      AnalyticX3<NG>(u0, m, ks, j, i, idx, ox, ox2, which, 2, 1.0, td);
+      for (int n = 0; n < Z4c::nz4c; ++n) {
+        const Real t = (q == 0) ? tv[n] : ((q == 1) ? td[n] : full[n]);
+        mx = Kokkos::fmax(mx, Kokkos::fabs(t));
+      }
+    }, Kokkos::Max<Real>(rmax));
+    res[q] = rmax;
+  }
+}
+
+// CalcRHS with cartoon_deriv = analytic vs interp on the same u0: max |difference| over
+// the interior per variable (col as in AnalyticErrors), and the size of the RHS
+template <int NG>
+void AnalyticRHS(MeshBlockPack *pmbp) {
+  auto &indcs = pmbp->pmesh->mb_indcs;
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je, ks = indcs.ks;
+  const int nmb = pmbp->nmb_thispack;
+  auto &size = pmbp->pmb->mb_size;
+  z4c::Z4c *pz4c = pmbp->pz4c;
+  const bool save = pz4c->opt.cartoon_analytic;
+  pz4c->opt.cartoon_analytic = false;
+  pz4c->CalcRHS<NG>(nullptr, 0);
+  DvceArray5D<Real> rint("cartoon_test_rhs_interp", pz4c->u_rhs.extent(0),
+                         pz4c->u_rhs.extent(1), pz4c->u_rhs.extent(2),
+                         pz4c->u_rhs.extent(3), pz4c->u_rhs.extent(4));
+  Kokkos::deep_copy(rint, pz4c->u_rhs);
+  pz4c->opt.cartoon_analytic = true;
+  pz4c->CalcRHS<NG>(nullptr, 0);
+  pz4c->opt.cartoon_analytic = save;
+  auto ran = pz4c->u_rhs;
+  const char *keys[3] = {"err_rhs_an", "err_rhs_an_c0", "err_rhs_an_far"};
+  const int cols[3] = {-1, 0, -2};
+  for (int q = 0; q < 3; ++q) {
+    const int col = cols[q];
+    Errs e;
+    for (int n = 0; n < Z4c::nz4c; ++n) {
+      Real emax = 0.0;
+      Kokkos::parallel_reduce("cartoon_test_rhs_an",
+        Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, is},
+                                               {nmb, je+1, ie+1}),
+      KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+        const Real dx = size.d_view(m).dx1;
+        const Real x = size.d_view(m).x1min + (i - is + 0.5)*dx;
+        const int c = static_cast<int>(Kokkos::floor(x/dx));
+        if ((col >= 0 && c != col) || (col == -2 && x < 0.25)) return;
+        mx = Kokkos::fmax(mx, Kokkos::fabs(ran(m,n,ks,j,i) - rint(m,n,ks,j,i)));
+      }, Kokkos::Max<Real>(emax));
+      e.v[n] = emax;
+    }
+    Report(keys[q], e);
+  }
+  Errs sz;
+  for (int n = 0; n < Z4c::nz4c; ++n) {
+    Real emax = 0.0;
+    Kokkos::parallel_reduce("cartoon_test_rhs_size",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>(DevExeSpace(), {0, js, is},
+                                             {nmb, je+1, ie+1}),
+    KOKKOS_LAMBDA(const int m, const int j, const int i, Real &mx) {
+      mx = Kokkos::fmax(mx, Kokkos::fabs(rint(m,n,ks,j,i)));
+    }, Kokkos::Max<Real>(emax));
+    sz.v[n] = emax;
+  }
+  Report("max_rhs", sz);
+}
+
+// returns err_an_d3 (an exact check: the values alone, gate)
+template <int NG>
+Real TestAnalytic(MeshBlockPack *pmbp, const Real sgn) {
+  const char *w[4] = {"d3", "d33", "d13", "d23"};
+  Real ed3 = 0.0;
+  for (int which = 0; which < 4; ++which) {
+    char key[64];
+    std::snprintf(key, sizeof(key), "err_an_%s", w[which]);
+    const Errs e = AnalyticErrors<NG>(pmbp, which, -1, sgn);
+    Report(key, e);
+    if (which == 0) {
+      int nmax;
+      ed3 = MaxOf(e, nmax);
+    }
+    for (int col = 0; col < 4; ++col) {
+      std::snprintf(key, sizeof(key), "err_an_%s_c%d", w[which], col);
+      Report(key, AnalyticErrors<NG>(pmbp, which, col, sgn));
+    }
+    std::snprintf(key, sizeof(key), "err_an_%s_far", w[which]);
+    Report(key, AnalyticErrors<NG>(pmbp, which, -2, sgn));
+  }
+  for (int which = 1; which < 3; ++which) {
+    Real c[3];
+    AnalyticCancellation<NG>(pmbp, which, c);
+    if (global_variable::my_rank == 0) {
+      std::printf("CARTOON_RESULT max_an_%s_c0_val %.17e all\n", w[which], c[0]);
+      std::printf("CARTOON_RESULT max_an_%s_c0_der %.17e all\n", w[which], c[1]);
+      std::printf("CARTOON_RESULT max_an_%s_c0_sum %.17e all\n", w[which], c[2]);
+    }
+  }
+  AnalyticRHS<NG>(pmbp);
+  return ed3;
 }
 
 //----------------------------------------------------------------------------------------
@@ -1343,6 +1577,19 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
     case 4: RunDerivs<4>(pmbp, uc); break;
   }
 
+  // 4b. M2g (D-035): analytic x3 derivatives on u0 (analytic field + axis BC) against the
+  // exact ones, the first-column 1/x^2 cancellation, and CalcRHS analytic vs interp
+  // <problem> m2g_flip = true reverses the rotation sense (negative control: must fail)
+  Real ean = 0.0;
+  if (pin->GetOrAddBoolean("problem", "m2g", true)) {
+    const Real sgn = pin->GetOrAddBoolean("problem", "m2g_flip", false) ? -1.0 : 1.0;
+    switch (ng) {
+      case 2: ean = TestAnalytic<2>(pmbp, sgn); break;
+      case 3: ean = TestAnalytic<3>(pmbp, sgn); break;
+      case 4: ean = TestAnalytic<4>(pmbp, sgn); break;
+    }
+  }
+
   // 5. optional timing on the production path: the fill vs CalcRHS (which includes one)
   if (ntime > 0) {
     Kokkos::Timer timer;
@@ -1411,12 +1658,12 @@ void ProblemGenerator::Z4cCartoonTest(ParameterInput *pin, const bool restart) {
   const Real ea = MaxOf(eaxis, nmax);
   bool ok = (ea <= tol_exact) && (exc <= tol_exact) && (epos <= tol_exact) &&
             (eadm <= tol_exact) && (ewxm <= tol_exact) &&
-            (etrk <= tol_exact);
+            (etrk <= tol_exact) && (ean <= tol_exact);
   if (global_variable::my_rank == 0) {
     std::printf("CARTOON_TEST %s err_axis=%.3e (%s) err_xcheck=%.3e err_pos=%.3e "
-                "err_adm2z4c=%.3e err_wx_exact=%.3e err_trk_pos=%.3e "
+                "err_adm2z4c=%.3e err_wx_exact=%.3e err_trk_pos=%.3e err_an_d3=%.3e "
                 "tol=%.1e\n", ok ? "PASS" : "FAIL", ea, Z4c::Z4c_names[nmax], exc, epos,
-                eadm, ewxm, etrk, tol_exact);
+                eadm, ewxm, etrk, ean, tol_exact);
   }
   if (!ok) std::exit(EXIT_FAILURE);
 }

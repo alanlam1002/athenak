@@ -253,3 +253,58 @@ def check_m2e_bl(ng):
     assert all(r["err_M_bl2"] <= 1.0e-12 for r in rs), rs
     assert o["err_H_blx"] < 0.5, (o, rs)
     assert rs[2]["err_H_blx"] > 10.0 * rs[2]["err_H_bl2"], rs[2]
+
+
+M2G_D = ("err_an_d33", "err_an_d13", "err_an_d23")
+
+
+def check_m2g(ng):
+    """M2g (D-035), cartoon_deriv = analytic: x3 derivatives from the axisymmetric
+    identities with FD in-plane derivatives. Away from the axis (x1 >= 0.25) they converge
+    at the FD order 2(ng-1); in the first columns 1/x1 ~ 1/dx1 costs at most one order.
+    d3 needs the values alone (exact, a gate in the pgen). CalcRHS analytic - interp
+    converges to 0 on the same state."""
+    npt = 2 * ng + 1
+    rs = []
+    for n in NS:
+        rc, out, res = run(ng, npt, n)
+        assert rc == 0 and "CARTOON_TEST PASS" in out, out[-3000:]
+        rs.append(res)
+    keys = ([k + "_far" for k in M2G_D] + [k + "_c0" for k in M2G_D] + list(M2G_D)
+            + ["err_rhs_an", "err_rhs_an_far"])
+    o = {k: math.log2(rs[1][k] / rs[2][k]) for k in keys}
+    # far orders at N = 32 -> 64 (CPU = PVC), d33 d13 d23: ng 2: 1.93 1.68 1.97 (d13 is
+    # 1.85 at 64 -> 128), ng 3: 3.89 3.85 3.96, ng 4: 5.84 5.94 5.93. First column:
+    # 2 ng - 3 (0.99, 2.97, 4.93; d23 keeps 2 (ng - 1))
+    for k in M2G_D:
+        assert o[k + "_far"] >= 2 * (ng - 1) - 0.4, (k, o)
+        assert o[k] >= 2 * ng - 3 - 0.3, (k, o)
+    assert o["err_rhs_an"] >= 2 * ng - 3 - 0.5, o
+    assert o["err_rhs_an_far"] >= 2 * (ng - 1) - 0.5, o
+    assert all(r["err_an_d3"] <= 1.0e-12 for r in rs), rs
+    assert rs[2]["max_rhs"] > 1.0e-2, rs[2]
+
+
+def check_m2g_flip_fails(ng):
+    """Negative control: the identities with the rotation sense reversed must fail."""
+    rc, out, res = run(ng, 2 * ng + 1, 32, ["problem/m2g_flip=true"])
+    assert rc != 0 and "CARTOON_TEST FAIL" in out, out[-3000:]
+    assert res["err_an_d3"] > 1.0e-3, res
+
+
+def check_m2g_fatals():
+    """cartoon_deriv: an unknown value, and analytic outside 2D Cartoon, are fatal."""
+    cases = (("inputs/ut_z4c_cartoon.athinput", "cartoon_deriv = bogus",
+              "cartoon_deriv must be interp or analytic"),
+             ("inputs/z4c_boosted.athinput", "cartoon_deriv = analytic",
+              "cartoon_deriv = analytic needs 2D Cartoon"))
+    for deck, line, msg in cases:
+        with open(deck) as fh:
+            text = fh.read()
+        assert "<z4c>\n" in text, deck
+        name = "ut_z4c_cartoon_m2g_fatal.athinput"
+        with open(name, "w") as fh:
+            fh.write(text.replace("<z4c>\n", f"<z4c>\n{line}\n", 1))
+        proc = subprocess.run(["./athena", "-i", name, "time/nlim=0"],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert proc.returncode != 0 and msg in proc.stdout, (deck, proc.stdout[-2000:])
